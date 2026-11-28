@@ -9,7 +9,8 @@ import { cn } from '../../lib/utils';
 import { Lead, LeadStatus } from '../../types';
 import { leadDisplayName } from '../../lib/leadName';
 import { stageLabel, useFunnel } from '../../lib/funnelConfig';
-import { LiveChat, LiveMessage, fetchLiveChats, fetchLiveMedia, fetchLiveMessages, sendLiveMessage } from '../../lib/wahaLive';
+import { LiveChat, fetchLiveMedia, sendLiveMessage } from '../../lib/wahaLive';
+import { useLiveChats, useLiveMessages } from '../../lib/useLiveChat';
 import LeadDetail from '../leads/LeadDetail';
 import {
   ConversationRow, addLeadNote, getSupabase, addOutgoingMessage, fetchConversationRows, formatPhoneBR, isSupabaseConfigured, localDay, phoneKey, useSupabaseLeads
@@ -128,11 +129,11 @@ export default function MessagingWorkspace() {
     setLoading(false);
   }, []);
   // Tempo real: cada mensagem nova gravada pelo agente aparece na hora (canal do Supabase).
-  // O recarregamento a cada 10 s garante que nada se perca se o canal cair.
+  // O recarregamento a cada 30 s garante que nada se perca se o canal cair.
   const [live, setLive] = useState(false);
   useEffect(() => {
     load();
-    const t = setInterval(() => load(true), 10000);
+    const t = setInterval(() => { if (!document.hidden) load(true); }, 30000);
     const sb = getSupabase();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const channel = sb
@@ -155,21 +156,7 @@ export default function MessagingWorkspace() {
   // Conversas lidas direto do WAHA (como no SPY): não dependem do n8n nem do banco
   const liveClinicId = currentClinic?.id || (currentClinicId && currentClinicId !== 'all' ? currentClinicId : '') || clinics[0]?.id || '';
   useAutoLabelSync(liveClinicId, refreshLeads);
-  const [liveChats, setLiveChats] = useState<LiveChat[]>([]);
-  const [liveState, setLiveState] = useState<{ ok: boolean; reason?: string }>({ ok: false });
-  useEffect(() => {
-    if (!liveClinicId) return;
-    let cancelled = false;
-    const run = async () => {
-      const r = await fetchLiveChats(liveClinicId);
-      if (cancelled) return;
-      setLiveState({ ok: r.ok && r.source === 'waha', reason: r.reason });
-      if (r.ok && r.source === 'waha') setLiveChats(r.data);
-    };
-    run();
-    const t = setInterval(run, 8000);
-    return () => { cancelled = true; clearInterval(t); };
-  }, [liveClinicId]);
+  const { chats: liveChats, state: liveState, loadingHistory } = useLiveChats(liveClinicId);
 
   const threads = useMemo<Thread[]>(() => {
     const byLead = new Map<string, ConversationRow[]>();
@@ -183,16 +170,21 @@ export default function MessagingWorkspace() {
       out.push({ lead, rows: list, last, fromClient: last.type === 'mensagem_cliente' });
     });
     // Conversas ao vivo do WAHA: valem mais que o banco para a última mensagem e trazem contatos que nunca viraram lead
+    // índices para não varrer todas as listas a cada conversa (são centenas)
+    const leadById = new Map<string, Lead>(leads.map(l => [l.id, l as Lead] as [string, Lead]));
+    const byId = new Map(out.map((t, i) => [t.lead.id, i]));
+    const byPhone = new Map<string, number>();
+    out.forEach((t, i) => { const k = phoneKey(t.lead.whatsapp); if (k && !byPhone.has(k)) byPhone.set(k, i); });
     liveChats.forEach(c => {
       const at = c.last.at || new Date(0).toISOString();
       const lastRow: ConversationRow = { id: `live:${c.chatId}`, leadId: c.leadId || '', type: c.last.fromMe ? 'mensagem_responsavel' : 'mensagem_cliente', message: c.last.body, createdAt: at };
-      const idx = c.leadId ? out.findIndex(t => t.lead.id === c.leadId) : out.findIndex(t => phoneKey(t.lead.whatsapp) === phoneKey(c.phone) && !!phoneKey(c.phone));
+      const idx = (c.leadId ? byId.get(c.leadId) : byPhone.get(phoneKey(c.phone))) ?? -1;
       if (idx >= 0) {
         if (at >= out[idx].last.createdAt) out[idx] = { ...out[idx], chat: c, last: lastRow, fromClient: !c.last.fromMe };
         else out[idx] = { ...out[idx], chat: c };
         return;
       }
-      const lead = (c.leadId ? leads.find(l => l.id === c.leadId) : undefined) || ({
+      const lead = (c.leadId ? leadById.get(c.leadId) : undefined) || ({
         id: c.leadId || `tel:${phoneKey(c.phone) || c.chatId}`, name: c.leadName || c.name || '', phone: c.phone, whatsapp: c.phone, email: '',
         clinicId: liveClinicId, sourceId: 'whatsapp', status: (c.status as LeadStatus) || LeadStatus.NEW, lastInteractionAt: at
       } as unknown as Lead);
@@ -229,35 +221,24 @@ export default function MessagingWorkspace() {
     waiting: threads.filter(t => !t.fromClient).length
   }), [threads]);
 
+  const [shown, setShown] = useState(100); // a lista aparece em blocos para a tela não travar
+  useEffect(() => { setShown(100); }, [filter, search, currentClinicId]);
+
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
     return threads.filter(t => {
       if (filter === 'unanswered' && !t.fromClient) return false;
       if (filter === 'waiting' && t.fromClient) return false;
       if (!q) return true;
-      return t.lead.name.toLowerCase().includes(q) || (t.lead.phone || '').includes(q) || t.last.message.toLowerCase().includes(q);
+      return (t.lead.name || '').toLowerCase().includes(q) || (t.lead.phone || '').includes(q) || t.last.message.toLowerCase().includes(q);
     });
   }, [threads, filter, search]);
 
   const selected = threads.find(t => t.lead.id === selectedId) || null;
-  const [liveMsgs, setLiveMsgs] = useState<LiveMessage[] | null>(null);
   const selectedKey = selected ? `${selected.lead.id}|${selected.chat?.chatId || ''}` : '';
-  useEffect(() => {
-    setLiveMsgs(null);
-    if (!selected || !liveClinicId) return;
-    let cancelled = false;
-    const isUuid = /^[0-9a-f-]{36}$/i.test(selected.lead.id);
-    const run = async () => {
-      const r = await fetchLiveMessages(liveClinicId, selected.chat
-        ? { chatId: selected.chat.chatId, session: selected.chat.session }
-        : { leadId: isUuid ? selected.lead.id : undefined, phone: selected.lead.whatsapp || selected.lead.phone });
-      if (!cancelled && r.ok && r.source === 'waha') setLiveMsgs(r.data);
-    };
-    run();
-    const t = setInterval(run, 5000);
-    return () => { cancelled = true; clearInterval(t); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedKey, liveClinicId]);
+  const { messages: liveMsgs, hasMore: hasOlder, loadingMore, loadMore } = useLiveMessages(liveClinicId, selectedKey, !selected ? null : selected.chat
+    ? { chatId: selected.chat.chatId, session: selected.chat.session }
+    : { leadId: /^[0-9a-f-]{36}$/i.test(selected.lead.id) ? selected.lead.id : undefined, phone: selected.lead.whatsapp || selected.lead.phone });
 
   const messages = useMemo<ConversationRow[]>(() => {
     if (!selected) return [];
@@ -268,7 +249,9 @@ export default function MessagingWorkspace() {
     }
     return [...selected.rows].reverse();
   }, [selected, liveMsgs]);
-  useEffect(() => { threadEndRef.current?.scrollIntoView({ block: 'end' }); }, [selectedId, messages.length]);
+  // rola para o fim só quando chega mensagem nova (não ao carregar as antigas)
+  const newestId = messages[messages.length - 1]?.id;
+  useEffect(() => { threadEndRef.current?.scrollIntoView({ block: 'end' }); }, [selectedId, newestId]);
 
   const fill = (text: string) => text
     .replace(/\{nome\}/g, selected ? leadDisplayName(selected.lead).split(' ')[0].replace(/^NOVO$/, '') : '')
@@ -319,8 +302,8 @@ export default function MessagingWorkspace() {
           <h1 className="text-2xl font-black tracking-tight text-[var(--color-text-primary)]">Chat</h1>
           <p className="text-xs text-[var(--color-text-muted)] mt-0.5">Conversas de WhatsApp do agente e da equipe, organizadas por contato.</p>
         </div>
-        <span className={cn('flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-bold', liveState.ok || live ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400')} title={live ? 'Novas mensagens aparecem na hora' : 'Atualizando a cada 10 segundos'}>
-          <span className={cn('w-2 h-2 rounded-full', liveState.ok || live ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400')} />{liveState.ok ? 'WhatsApp ao vivo' : live ? 'Ao vivo (banco)' : 'Atualiza a cada 10 s'}
+        <span className={cn('flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-bold', liveState.ok || live ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400')} title={live ? 'Novas mensagens aparecem na hora' : 'Atualizando a cada 30 segundos'}>
+          <span className={cn('w-2 h-2 rounded-full', liveState.ok || live ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400')} />{liveState.ok ? 'WhatsApp ao vivo' : live ? 'Ao vivo (banco)' : 'Atualiza a cada 30 s'}
         </span>
         <button onClick={() => load()} className="flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
           <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Atualizar
@@ -358,7 +341,7 @@ export default function MessagingWorkspace() {
                 <p className="text-xs">{search || filter !== 'all' ? 'Nenhuma conversa com esse filtro.' : 'Ainda não há conversas registradas.'}</p>
               </div>
             )}
-            {visible.map(t => (
+            {visible.slice(0, shown).map(t => (
               <button key={t.lead.id} onClick={() => setSelectedId(t.lead.id)} className={cn('w-full text-left px-3 py-3 flex gap-3 border-b border-slate-100 dark:border-slate-800/70 cursor-pointer transition-colors', selectedId === t.lead.id ? 'bg-blue-50 dark:bg-blue-950/40' : 'hover:bg-slate-50 dark:hover:bg-slate-800/50')}>
                 <span className="w-10 h-10 shrink-0 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center text-xs font-extrabold text-slate-600 dark:text-slate-200">
                   {leadDisplayName(t.lead).split(' ').slice(0, 2).map(p => p[0]).join('').toUpperCase()}
@@ -379,6 +362,10 @@ export default function MessagingWorkspace() {
                 </span>
               </button>
             ))}
+            {visible.length > shown && (
+              <button onClick={() => setShown(n => n + 100)} className="w-full py-3 text-xs font-bold text-blue-600 dark:text-blue-400 cursor-pointer">Mostrar mais conversas ({visible.length - shown})</button>
+            )}
+            {loadingHistory && <p className="py-3 text-center text-[11px] text-slate-400">Carregando conversas mais antigas…</p>}
           </div>
         </div>
 
@@ -404,6 +391,13 @@ export default function MessagingWorkspace() {
               </div>
 
               <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-4 py-4 space-y-1.5 bg-slate-50/60 dark:bg-slate-950/30">
+                {hasOlder && (
+                  <div className="text-center">
+                    <button onClick={loadMore} disabled={loadingMore} className="px-3 py-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-bold text-slate-600 dark:text-slate-300 disabled:opacity-50 cursor-pointer">
+                      {loadingMore ? 'Carregando…' : 'Carregar mensagens anteriores'}
+                    </button>
+                  </div>
+                )}
                 {messages.map((m, i) => {
                   const showDay = i === 0 || localDay(messages[i - 1].createdAt) !== localDay(m.createdAt);
                   return (
