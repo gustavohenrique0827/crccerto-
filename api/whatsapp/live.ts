@@ -8,8 +8,8 @@
  *   WAHA_API_KEY  a mesma chave (X-Api-Key) do WAHA
  *
  * POST /api/whatsapp/live  { action: 'chats' | 'messages', clinicId, ... }
- *   chats:    { clinicId }                          -> últimas conversas de todas as sessões da clínica
- *   messages: { clinicId, leadId? | phone?, chatId?, session? }  -> mensagens da conversa (até 300 por sessão)
+ *   chats:    { clinicId, limit?, offset? }         -> conversas (mais recentes primeiro) de todas as sessões da clínica
+ *   messages: { clinicId, leadId? | phone?, chatId?, session? }  -> mensagens da conversa (limit, padrão 300 por sessão)
  *   media:    { clinicId, session, chatId, messageId }  -> o arquivo (áudio, imagem, vídeo, documento) em binário
  * Authorization: Bearer <token da sessão do Supabase>. O acesso à clínica é conferido aqui.
  */
@@ -90,22 +90,51 @@ const mediaLabel = (m: any) => {
   return '📎 Arquivo';
 };
 
+/*
+ * Regras das etiquetas do WhatsApp -> etapa do funil. Cada clínica nomeia as etiquetas de um jeito,
+ * então a regra olha palavras-chave no nome (sem acento e sem maiúsculas).
+ */
+export type LabelTarget = 'paciente' | 'vendido' | 'faltou' | 'compareceu' | 'agendamento' | '2_contato';
+
+/** Quando o contato tem várias etiquetas, vale a primeira desta lista. */
+export const LABEL_PRIORITY: LabelTarget[] = ['paciente', 'vendido', 'faltou', 'compareceu', 'agendamento', '2_contato'];
+
+export function labelRule(name: string): LabelTarget | null {
+  const n = String(name || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  if (n.includes('paciente')) return 'paciente';
+  if (n.includes('nao veio') || n.includes('nao compareceu') || n.includes('faltou')) return 'faltou';
+  if (/venda (feita|realizada|fechada)|vendid|comprou|fechou/.test(n)) return 'vendido';
+  if (n.includes('avaliacao feita') || n.includes('avaliacao realizada') || n.includes('compareceu') || n.includes('orcamento')) return 'compareceu';
+  if (/(avaliacao|consulta) (agendada|marcada)|^agendad[oa]$|agendamento/.test(n)) return 'agendamento';
+  if (n.includes('follow') || n.includes('retornar contato')) return '2_contato';
+  return null;
+}
+
+const EARLY = new Set(['novo', 'contatado', '1_contato', '2_contato', '3_contato', 'interagiu', 'agendou']);
+const LOCKED = new Set(['vendido', 'comprou', 'desqualificado', 'perdido', 'paciente']);
+
+/** A etiqueta só empurra o lead para a frente no funil; etapas finais não são mexidas. */
+export function canMove(current: string, target: LabelTarget): boolean {
+  if (LOCKED.has(current) || current === target) return false;
+  if (target === 'paciente' || EARLY.has(current) || current === 'faltou') return true;
+  if (current === 'agendamento') return target === 'compareceu' || target === 'vendido';
+  if (current === 'compareceu') return target === 'vendido';
+  return false;
+}
+
+/** Todos os leads da clínica: o Supabase devolve no máximo 1000 linhas por consulta, por isso em páginas. */
+async function allLeads(sb: any, clinicId: string): Promise<any[]> {
+  const out: any[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await sb.from('leads').select('id,name,phone,whatsapp,status').eq('clinic_id', clinicId).order('id').range(from, from + 999);
+    if (error) throw new Error(error.message);
+    out.push(...(data || []));
+    if (!data || data.length < 1000) return out;
+  }
+}
+
 /** Lê as etiquetas do WhatsApp (WAHA) e coloca cada lead na etapa certa. apply=false só mostra o que mudaria. */
 async function syncLabels(sb: any, clinicId: string, sessions: string[], apply: boolean) {
-  // Lê as etiquetas do WhatsApp (WAHA) e coloca cada lead na etapa certa. apply=false só mostra o que mudaria.
-  const norm = (v: string) => v.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-  const ruleFor = (name: string): string | null => {
-    const n = norm(name);
-    if (n.includes('paciente')) return 'paciente';
-    if (n.includes('nao veio')) return 'faltou';
-    if (n.includes('avaliacao feita')) return 'compareceu';
-    if (n.includes('avaliacao agendada')) return 'agendamento';
-    if (n.includes('follow') || n.includes('retornar contato')) return '2_contato';
-    return null;
-  };
-  const PRIORITY = ['paciente', 'faltou', 'compareceu', 'agendamento', '2_contato'];
-  const EARLY = new Set(['novo', 'contatado', '1_contato', '2_contato', '3_contato', 'interagiu', 'agendou']);
-  const LOCKED = new Set(['vendido', 'comprou', 'desqualificado', 'perdido', 'paciente']);
   const forStatus = new Map<string, Set<string>>(); // chave do telefone -> estados sugeridos
   const perLabel: any[] = [];
   let unresolved = 0;
@@ -120,7 +149,7 @@ async function syncLabels(sb: any, clinicId: string, sessions: string[], apply: 
     lidsLoaded += Array.isArray(lids) ? lids.length : 0;
     if (Array.isArray(lids)) for (const x of lids) { if (x?.lid && x?.pn) lidMap.set(String(x.lid), String(x.pn)); }
     await Promise.all(labels.map(async (l: any) => {
-      const target = ruleFor(String(l.name || ''));
+      const target = labelRule(String(l.name || ''));
       if (!target) { perLabel.push({ label: l.name, regra: 'ignorada', chats: 0 }); return; }
       const chatsRes = await wahaRaw(`/api/${sess}/labels/${encodeURIComponent(String(l.id))}/chats`, 20000);
       const list: any[] = Array.isArray(chatsRes.json) ? chatsRes.json : [];
@@ -142,18 +171,16 @@ async function syncLabels(sb: any, clinicId: string, sessions: string[], apply: 
       perLabel.push({ label: l.name, regra: target, httpStatus: chatsRes.status, chats: list.length, comTelefone: matched });
     }));
   }
-  const { data: leadRows } = await sb.from('leads').select('id,name,phone,whatsapp,status').eq('clinic_id', clinicId).limit(5000);
+  const leadRows = await allLeads(sb, clinicId);
   const moves: Record<string, string[]> = {};
   let touched = 0;
-  for (const l of leadRows || []) {
+  for (const l of leadRows) {
     const ks = [key8(l.whatsapp), key8(l.phone)].filter(Boolean);
     const sug = new Set<string>();
     ks.forEach(k => forStatus.get(k)?.forEach(x => sug.add(x)));
     if (sug.size === 0) continue;
-    const target = PRIORITY.find(x => sug.has(x))!;
-    const cur = String(l.status);
-    if (LOCKED.has(cur) || cur === target) continue;
-    if (target !== 'paciente' && !EARLY.has(cur) && cur !== 'faltou') continue;
+    const target = LABEL_PRIORITY.find(x => sug.has(x))!;
+    if (!canMove(String(l.status), target)) continue;
     (moves[target] ||= []).push(l.id);
     touched++;
   }
@@ -224,11 +251,15 @@ export default async function handler(req: Req, res: Res) {
 
   try {
     if (body.action === 'chats') {
-      const { data: leadRows } = await sb.from('leads').select('id,name,phone,whatsapp,status').eq('clinic_id', clinicId).limit(5000);
+      const limit = Math.min(Math.max(Number(body.limit) || 80, 1), 200);
+      const offset = Math.max(Number(body.offset) || 0, 0);
+      const [leadRows, lists] = await Promise.all([
+        allLeads(sb, clinicId),
+        Promise.all(sessions.map(async s => ({ s, rows: (await waha(`/api/${encodeURIComponent(s)}/chats/overview?limit=${limit}&offset=${offset}`, 20000)) as any[] | null })))
+      ]);
       const byKey = new Map<string, any>();
-      (leadRows || []).forEach((l: any) => { [key8(l.whatsapp), key8(l.phone)].filter(Boolean).forEach(k => { if (!byKey.has(k)) byKey.set(k, l); }); });
+      leadRows.forEach((l: any) => { [key8(l.whatsapp), key8(l.phone)].filter(Boolean).forEach(k => { if (!byKey.has(k)) byKey.set(k, l); }); });
 
-      const lists = await Promise.all(sessions.map(async s => ({ s, rows: (await waha(`/api/${encodeURIComponent(s)}/chats/overview?limit=80`)) as any[] | null })));
       const reachable = lists.some(l => Array.isArray(l.rows));
       const out = new Map<string, any>();
       for (const { s, rows } of lists) {
@@ -249,7 +280,9 @@ export default async function handler(req: Req, res: Res) {
         }
       }
       const chats = [...out.values()].sort((a, b) => (b.last.at || '').localeCompare(a.last.at || ''));
-      return res.status(200).json({ ok: true, source: reachable ? 'waha' : 'none', reason: reachable ? undefined : 'O WAHA não respondeu.', chats });
+      // uma sessão devolveu a página cheia: ainda há conversas mais antigas
+      const hasMore = lists.some(l => (l.rows?.length || 0) >= limit);
+      return res.status(200).json({ ok: true, source: reachable ? 'waha' : 'none', reason: reachable ? undefined : 'O WAHA não respondeu.', chats, hasMore });
     }
 
     if (body.action === 'media') {
@@ -355,7 +388,8 @@ export default async function handler(req: Req, res: Res) {
       }
       if (chatIds.length === 0) return res.status(200).json({ ok: true, source: 'none', reason: 'Contato sem telefone.', messages: [] });
 
-      const jobs = useSessions.flatMap(s => chatIds.map(async c => ({ s, c, rows: (await waha(`/api/${encodeURIComponent(s)}/chats/${encodeURIComponent(c)}/messages?limit=300&downloadMedia=false`)) as any[] | null })));
+      const limit = Math.min(Math.max(Number(body.limit) || 300, 1), 1000);
+      const jobs = useSessions.flatMap(s => chatIds.map(async c => ({ s, c, rows: (await waha(`/api/${encodeURIComponent(s)}/chats/${encodeURIComponent(c)}/messages?limit=${limit}&downloadMedia=false`, 20000)) as any[] | null })));
       const results = await Promise.all(jobs);
       const reachable = results.some(r => Array.isArray(r.rows));
       const seen = new Map<string, any>();
@@ -376,7 +410,8 @@ export default async function handler(req: Req, res: Res) {
         }
       }
       const messages = [...seen.values()].filter(m => m.text).sort((a, b) => a.at.localeCompare(b.at));
-      return res.status(200).json({ ok: true, source: reachable ? 'waha' : 'none', reason: reachable ? undefined : 'O WAHA não respondeu.', messages });
+      const hasMore = limit < 1000 && results.some(r => (r.rows?.length || 0) >= limit);
+      return res.status(200).json({ ok: true, source: reachable ? 'waha' : 'none', reason: reachable ? undefined : 'O WAHA não respondeu.', messages, hasMore });
     }
 
     return fail(res, 400, 'Ação desconhecida.');

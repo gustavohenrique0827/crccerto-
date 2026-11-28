@@ -1503,3 +1503,37 @@ export async function saveAgentBudget(clinicId: string, budget: AgentBudget): Pr
   if (error) console.error('Erro ao salvar orçamento do agente:', error.message);
   return !error;
 }
+
+/** Importação em lote: pula quem já existe na clínica (mesmos 8 últimos dígitos do telefone). */
+export async function importLeadsToDb(clinicId: string, leads: Partial<DbLead>[], onProgress?: (done: number) => void): Promise<{ criados: number; jaExistiam: number; falhas: number; erro?: string }> {
+  const sb = getSupabase();
+  if (!sb || !isUuid(clinicId)) return { criados: 0, jaExistiam: 0, falhas: leads.length, erro: 'Escolha uma clínica conectada ao banco.' };
+  let existing: any[];
+  try {
+    existing = await fetchAllRows((a, b) => sb.from('leads').select('phone,whatsapp').eq('clinic_id', clinicId).order('id').range(a, b));
+  } catch (e: any) {
+    return { criados: 0, jaExistiam: 0, falhas: leads.length, erro: e?.message };
+  }
+  const known = new Set(existing.flatMap((l: any) => [phoneKey(l.phone), phoneKey(l.whatsapp)]).filter(Boolean));
+  const fresh = leads.filter(l => !known.has(phoneKey(l.phone)));
+  const result = { criados: 0, jaExistiam: leads.length - fresh.length, falhas: 0, erro: undefined as string | undefined };
+  const rows = fresh.map(l => withoutExtraColumns(leadToRow({ ...l, id: newUuid(), clinicId })));
+  for (let i = 0; i < rows.length; i += 200) {
+    const chunk = rows.slice(i, i + 200);
+    const { error } = await sb.from('leads').insert(chunk);
+    if (!error) result.criados += chunk.length;
+    else {
+      // um registro recusado derruba o lote: grava um por um para salvar os demais
+      for (const row of chunk) {
+        const { error: one } = await sb.from('leads').insert([row]);
+        if (!one) result.criados++;
+        else if (one.code === '23505') result.jaExistiam++;
+        else { result.falhas++; result.erro = one.message; if (result.criados === 0 && result.falhas >= 5) break; }
+      }
+      if (result.criados === 0 && result.falhas >= 5) { result.falhas = rows.length - result.jaExistiam; break; }
+    }
+    onProgress?.(Math.min(i + chunk.length, rows.length));
+  }
+  window.dispatchEvent(new CustomEvent('crm_leads_updated'));
+  return result;
+}

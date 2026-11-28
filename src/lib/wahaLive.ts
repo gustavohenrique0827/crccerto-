@@ -37,11 +37,12 @@ async function call<T>(body: Record<string, unknown>, pick: (j: any) => T, empty
   }
 }
 
-export const fetchLiveChats = (clinicId: string) =>
-  call<LiveChat[]>({ action: 'chats', clinicId }, j => (j.chats || []) as LiveChat[], []);
+/** Uma página de conversas (mais recentes primeiro). */
+export const fetchLiveChats = (clinicId: string, offset = 0, limit = 80) =>
+  call<{ chats: LiveChat[]; hasMore: boolean }>({ action: 'chats', clinicId, offset, limit }, j => ({ chats: (j.chats || []) as LiveChat[], hasMore: !!j.hasMore }), { chats: [], hasMore: false });
 
-export const fetchLiveMessages = (clinicId: string, target: { leadId?: string; phone?: string; chatId?: string; session?: string }) =>
-  call<LiveMessage[]>({ action: 'messages', clinicId, ...target }, j => (j.messages || []) as LiveMessage[], []);
+export const fetchLiveMessages = (clinicId: string, target: { leadId?: string; phone?: string; chatId?: string; session?: string }, limit = 40) =>
+  call<{ messages: LiveMessage[]; hasMore: boolean }>({ action: 'messages', clinicId, limit, ...target }, j => ({ messages: (j.messages || []) as LiveMessage[], hasMore: !!j.hasMore }), { messages: [], hasMore: false });
 
 /** Baixa o arquivo (áudio, imagem, vídeo, documento) de uma mensagem. Devolve o Blob ou o motivo do erro. */
 export async function fetchLiveMedia(clinicId: string, m: { session: string; chatId: string; messageId: string }): Promise<{ blob?: Blob; error?: string }> {

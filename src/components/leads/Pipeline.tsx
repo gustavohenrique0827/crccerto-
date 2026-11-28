@@ -6,6 +6,7 @@ import {
   Search, 
   Filter, 
   Download, 
+  Upload,
   Minimize2, 
   Maximize2, 
   Archive, 
@@ -40,6 +41,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import LeadTable from './LeadTable';
 import KanbanColumn, { StageGoal } from './KanbanColumn';
 import KanbanCard from './KanbanCard';
+import ImportLeadsModal from './ImportLeadsModal';
 import { cn } from '@/src/lib/utils';
 import { exportToCSV } from '../../lib/exportUtils';
 import { useApp } from '../../context/AppContext';
@@ -182,6 +184,8 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
   const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([]);
   const [isGlobalBatchMoveOpen, setIsGlobalBatchMoveOpen] = useState(false);
   const [isGlobalBatchOwnerOpen, setIsGlobalBatchOwnerOpen] = useState(false);
+
+  const [isImportOpen, setIsImportOpen] = useState(false);
 
   const handleExport = () => {
     exportToCSV(filteredLeads, 'leads');
@@ -628,6 +632,16 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
             </AnimatePresence>
           </div>
 
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => setIsImportOpen(true)}
+            title="Importar leads de uma planilha (Excel ou CSV)"
+          >
+            <Upload size={14} />
+            <span className="hidden md:inline">Importar</span>
+          </Button>
+
           <Button 
             variant="ghost"
             size="xs"
@@ -639,6 +653,13 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
           </Button>
         </div>
       </Card>
+
+      {isImportOpen && (
+        <ImportLeadsModal
+          initialClinicId={selectedClinicId !== 'all' ? selectedClinicId : (currentClinic?.id || '')}
+          onClose={() => setIsImportOpen(false)}
+        />
+      )}
 
       {/* Active Filter Chips */}
       {activeFiltersCount > 0 && (
