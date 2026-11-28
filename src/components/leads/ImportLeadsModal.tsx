@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Download, FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { ParsedImport, readLeadFile } from '../../lib/importLeads';
+import { isPdfOrPhoto, readLeadsFromPdfOrPhoto } from '../../lib/extractLeads';
 import { importLeadsToDb, isUuid } from '../../lib/supabase';
 import { stageLabel } from '../../lib/funnelConfig';
 import { exportToCSV } from '../../lib/exportUtils';
@@ -9,7 +10,7 @@ import { Button } from '../ui/Button';
 
 const MODEL = [{ nome: 'Maria Silva', telefone: '(63) 99999-0000', email: '', origem: 'WhatsApp', etapa: 'Novo lead', procedimento: 'Implante', observacao: '' }];
 
-/** Sobe uma planilha de leads (.xlsx ou .csv) para a clínica escolhida. */
+/** Sobe leads (planilha .xlsx/.csv, PDF ou foto) para a clínica escolhida. */
 export default function ImportLeadsModal({ initialClinicId, onClose }: { initialClinicId: string; onClose: () => void }) {
   const { clinics, addToast } = useApp();
   const [clinicId, setClinicId] = useState(isUuid(initialClinicId) ? initialClinicId : '');
@@ -19,12 +20,16 @@ export default function ImportLeadsModal({ initialClinicId, onClose }: { initial
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(0);
   const [summary, setSummary] = useState('');
+  const [reading, setReading] = useState(false);
+  const [byAi, setByAi] = useState(false); // lido de PDF/foto: mostra todas as linhas para conferência
 
   const pick = async (file?: File) => {
-    if (!file) return;
-    setFileName(file.name); setParsed(null); setError(''); setSummary('');
-    try { setParsed(await readLeadFile(file)); }
+    if (!file || reading || busy) return;
+    const ai = isPdfOrPhoto(file);
+    setFileName(file.name); setParsed(null); setError(''); setSummary(''); setByAi(ai); setReading(true);
+    try { setParsed(ai ? await readLeadsFromPdfOrPhoto(file) : await readLeadFile(file)); }
     catch (e: any) { setError(e?.message || 'Não consegui ler o arquivo.'); }
+    finally { setReading(false); }
   };
 
   const run = async () => {
@@ -49,7 +54,7 @@ export default function ImportLeadsModal({ initialClinicId, onClose }: { initial
           <h2 className="text-base font-extrabold text-slate-900 dark:text-white">Importar leads</h2>
           <button onClick={onClose} disabled={busy} aria-label="Fechar" className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"><X size={18} /></button>
         </div>
-        <p className="text-xs text-slate-500 dark:text-slate-400">Envie uma planilha Excel (.xlsx) ou CSV. A primeira linha precisa ter os títulos. Só <strong>Telefone</strong> é obrigatório; também entram Nome, E-mail, Origem, Etapa, Procedimento, Observação, Tags, Responsável e Valor. Quem já está no CRM não é duplicado.</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400">Envie uma planilha Excel (.xlsx), um CSV, um PDF ou uma foto da lista. Na planilha, a primeira linha precisa ter os títulos. Só <strong>Telefone</strong> é obrigatório; também entram Nome, E-mail, Origem, Etapa, Procedimento, Observação, Tags, Responsável e Valor. Quem já está no CRM não é duplicado.</p>
         <button onClick={() => exportToCSV(MODEL, 'modelo-importacao-leads')} className="flex items-center gap-1.5 text-xs font-bold text-blue-600 dark:text-blue-400 cursor-pointer"><Download size={13} />Baixar planilha modelo</button>
 
         <label className="block space-y-1">
@@ -64,7 +69,8 @@ export default function ImportLeadsModal({ initialClinicId, onClose }: { initial
           onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); pick(e.dataTransfer.files[0]); }}>
           <FileSpreadsheet size={28} className="text-slate-400" />
           <span className="text-xs font-bold text-slate-700 dark:text-slate-200">{fileName || 'Clique ou arraste o arquivo aqui'}</span>
-          <input type="file" accept=".xlsx,.csv,.txt" disabled={busy} className="hidden" onChange={e => { pick(e.target.files?.[0]); e.target.value = ''; }} />
+          {reading && <span className="flex items-center gap-1.5 text-[11px] font-bold text-blue-600"><Loader2 size={13} className="animate-spin" />Lendo o arquivo…</span>}
+          <input type="file" accept=".xlsx,.csv,.txt,.pdf,image/*" disabled={busy || reading} className="hidden" onChange={e => { pick(e.target.files?.[0]); e.target.value = ''; }} />
         </label>
 
         {error && <p className="text-xs font-semibold text-rose-600">{error}</p>}
@@ -72,10 +78,11 @@ export default function ImportLeadsModal({ initialClinicId, onClose }: { initial
         {parsed && (
           <div className="space-y-2">
             <p className="text-xs text-slate-600 dark:text-slate-300"><strong>{parsed.rows.length}</strong> de {parsed.total} linha(s) prontas para importar. {parsed.semTelefone > 0 && `${parsed.semTelefone} sem telefone válido. `}{parsed.repetidos > 0 && `${parsed.repetidos} repetidas no arquivo.`}</p>
-            <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            {byAi && <p className="text-xs font-semibold text-amber-600">Leitura automática: confira nomes e telefones com o original antes de importar.</p>}
+            <div className="overflow-auto max-h-56 rounded-xl border border-slate-200 dark:border-slate-800">
               <table className="w-full text-[11px] text-left text-slate-700 dark:text-slate-200">
                 <thead><tr className="text-slate-400"><th className="px-2 py-1.5">Nome</th><th className="px-2 py-1.5">Telefone</th><th className="px-2 py-1.5">Etapa</th></tr></thead>
-                <tbody>{parsed.rows.slice(0, 5).map(r => <tr key={r.phone} className="border-t border-slate-100 dark:border-slate-800"><td className="px-2 py-1.5">{r.name || '—'}</td><td className="px-2 py-1.5">{r.phone}</td><td className="px-2 py-1.5">{stageLabel(r.status)}</td></tr>)}</tbody>
+                <tbody>{(byAi ? parsed.rows : parsed.rows.slice(0, 5)).map(r => <tr key={r.phone} className="border-t border-slate-100 dark:border-slate-800"><td className="px-2 py-1.5">{r.name || '—'}</td><td className="px-2 py-1.5">{r.phone}</td><td className="px-2 py-1.5">{stageLabel(r.status)}</td></tr>)}</tbody>
               </table>
             </div>
           </div>
