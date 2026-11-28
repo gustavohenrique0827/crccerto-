@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { cleanPhone, parseCsv, parseXlsx, toImportRows } from '../src/lib/importLeads';
 import { canMove, labelRule } from '../api/whatsapp/live';
+import { itemsToImport } from '../src/lib/extractLeads';
 
 describe('etiquetas do WhatsApp', () => {
   it('reconhece os nomes usados pelas clínicas', () => {
@@ -45,5 +46,14 @@ sys.stdout.buffer.write(b.getvalue())`;
     const bytes = execFileSync('python3', ['-I', '-c', py]);
     const table = await parseXlsx(new Uint8Array(bytes).buffer);
     expect(toImportRows(table).rows[0]).toMatchObject({ name: 'João & Cia', phone: '5563999653869' });
+  });
+});
+
+describe('importação de PDF e foto', () => {
+  it('aplica as mesmas regras da planilha ao que foi lido', () => {
+    const r = itemsToImport([{ nome: 'Ana', telefone: '(63) 99965-3869', etapa: 'Consulta agendada' }, { nome: 'Ilegível', telefone: '' }]);
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]).toMatchObject({ name: 'Ana', phone: '5563999653869', status: 'agendamento' });
+    expect(r.semTelefone).toBe(1);
   });
 });
