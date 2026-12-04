@@ -43,6 +43,7 @@ import KanbanColumn, { StageGoal } from './KanbanColumn';
 import KanbanCard from './KanbanCard';
 import ImportLeadsModal from './ImportLeadsModal';
 import { cn } from '@/src/lib/utils';
+import { usefulTags } from '@/src/lib/tags';
 import { useAssignableMembers } from '@/src/lib/tasksStore';
 import { exportToCSV } from '../../lib/exportUtils';
 import { useApp } from '../../context/AppContext';
@@ -101,7 +102,7 @@ function leadMatches(lead: Lead, term: string) {
   const digits = term.replace(/\D/g, '');
   return normalize(lead.name).includes(q) ||
     (digits.length >= 4 && String(lead.whatsapp || lead.phone || '').replace(/\D/g, '').includes(digits)) ||
-    (lead.tags || []).some(t => normalize(t).includes(q)) ||
+    usefulTags(lead.tags).some(t => normalize(t).includes(q)) ||
     normalize(lead.procedureType).includes(q);
 }
 
@@ -249,7 +250,7 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
 
     const value = Number(lead.estimatedValue || 0);
     const matchesValue = (!valueMin || value >= Number(valueMin)) && (!valueMax || value <= Number(valueMax));
-    const matchesTag = !tagFilter.trim() || (lead.tags || []).some(t => t.toLowerCase().includes(tagFilter.trim().toLowerCase()));
+    const matchesTag = !tagFilter.trim() || usefulTags(lead.tags).some(t => t.toLowerCase().includes(tagFilter.trim().toLowerCase()));
 
     return matchesSearch && matchesClinic && matchesStage && matchesPriority && matchesSource && matchesOwner && matchesDate && matchesValue && matchesTag;
   });
