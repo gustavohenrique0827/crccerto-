@@ -16,6 +16,7 @@ import { Lead, LeadStatus } from '../../types';
 import { motion, AnimatePresence } from 'motion/react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
+import { usefulTags } from '@/src/lib/tags';
 import { cn } from '@/src/lib/utils';
 import { stageList, stageColor } from '@/src/lib/funnelConfig';
 import { formatPhoneBR } from '@/src/lib/supabase';
@@ -155,12 +156,12 @@ export default function KanbanCard({
                   {getPriorityConfig(lead.priority).label}
                 </span>
               )}
-              {lead.tags?.[0] && (
+              {usefulTags(lead.tags)[0] && (
                 <span className={cn(
                   "rounded-full bg-[var(--color-surface-sunken)] text-[var(--color-text-muted)] font-medium tracking-normal border border-[var(--color-border-default)] truncate max-w-[85px]",
                   isCompact ? "px-1.5 py-0.2 text-[8px]" : "px-2 py-0.2 text-[8.5px]"
                 )}>
-                  {lead.tags[0]}
+                  {usefulTags(lead.tags)[0]}
                 </span>
               )}
             </div>

@@ -49,6 +49,7 @@ import TaskModal from '../dashboard/TaskModal';
 import SalePanel from './SalePanel';
 import { SaleDetails, emptySale, closedTotal, saleSummary } from '@/src/lib/sale';
 import { ageLabel, formatCep, lookupCep } from '@/src/lib/person';
+import { usefulTags } from '@/src/lib/tags';
 import { useUnsavedGuard } from '@/src/hooks/useUnsavedGuard';
 
 interface LeadDetailProps {
@@ -780,11 +781,11 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                           <input type="number" value={draft.estimatedValue ?? ''} onChange={e => setDraft(d => ({ ...d, estimatedValue: e.target.value }))} readOnly={!isEditing} className={cn("w-full bg-transparent text-xs font-bold text-slate-800 dark:text-white outline-none", isEditing ? "focus:text-blue-600" : "cursor-default")} />
                         </label>
 
-                      {lead?.tags && lead.tags.length > 0 && (
+                      {usefulTags(lead?.tags).length > 0 && (
                         <div className="bg-white dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800">
-                          <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-2">Tags / Interesses</span>
+                          <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-2">Interesses</span>
                           <div className="flex flex-wrap gap-1.5">
-                            {(lead?.tags || []).map((tag, i) => (
+                            {usefulTags(lead?.tags).map((tag, i) => (
                               <span key={i} className="px-2 py-0.5 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 text-[10px] font-bold rounded-md">
                                 {tag}
                               </span>
