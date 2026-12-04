@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { getCalendarFieldMapping } from '../lib/googleCalendarMapping';
 import { addSyncLog } from '../lib/syncHistory';
+import { loadTasks, isoDay } from '../lib/tasksStore';
 
 function playAlertChime() {
   try {
@@ -25,7 +26,42 @@ function playAlertChime() {
 }
 
 export function useBrowserNotifications() {
-  const { addToast } = useApp();
+  const { addToast, user } = useApp();
+
+  // Aviso no dia marcado, para o responsável pela tarefa (uma vez por tarefa/dia)
+  useEffect(() => {
+    if (!user?.id) return;
+    let stopped = false;
+    const checkTasks = async () => {
+      const today = isoDay();
+      const tasks = await loadTasks();
+      if (stopped) return;
+      const seen: string[] = JSON.parse(localStorage.getItem('crm_notified_tasks') || '[]').filter((k: string) => k.endsWith(today));
+      tasks
+        .filter(t => t.dueDate === today && t.status !== 'completed' && t.status !== 'cancelled')
+        .filter(t => (t.responsibleId ? t.responsibleId === user.id : t.responsible === user.name))
+        .forEach(t => {
+          const key = `${user.id}|${t.id}|${today}`;
+          if (seen.includes(key)) return;
+          seen.push(key);
+          const body = t.patientName ? `${t.title} (${t.patientName})` : t.title;
+          if ('Notification' in window && Notification.permission === 'granted') {
+            try { new Notification('Tarefa para hoje', { body, icon: '/favicon.ico' }); } catch {}
+          }
+          playAlertChime();
+          addToast(`Tarefa para hoje: ${body}`, 'info');
+        });
+      localStorage.setItem('crm_notified_tasks', JSON.stringify(seen));
+    };
+    checkTasks();
+    const interval = setInterval(checkTasks, 5 * 60 * 1000);
+    window.addEventListener('crm_tasks_updated', checkTasks);
+    return () => {
+      stopped = true;
+      clearInterval(interval);
+      window.removeEventListener('crm_tasks_updated', checkTasks);
+    };
+  }, [user?.id, user?.name]);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && 'Notification' in window) {
@@ -41,29 +77,6 @@ export function useBrowserNotifications() {
     const checkReminders = () => {
       try {
         const now = Date.now();
-        const todayStr = new Date().toISOString().split('T')[0];
-
-        // 1. Check local lead tasks
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (key && key.startsWith('lead_tasks_')) {
-            const tasks = JSON.parse(localStorage.getItem(key) || '[]');
-            tasks.forEach((task: any) => {
-              if (task.status === 'pending' && task.date === todayStr && !task.notified) {
-                if ('Notification' in window && Notification.permission === 'granted') {
-                  new Notification('Lembrete de Tarefa CRM', {
-                    body: `Tarefa pendente para hoje: ${task.title}`,
-                    icon: '/favicon.ico'
-                  });
-                }
-                addToast(`Tarefa pendente: ${task.title}`, 'info');
-                task.notified = true;
-                localStorage.setItem(key, JSON.stringify(tasks));
-              }
-            });
-          }
-        }
-
         // 2. Check Google Calendar synchronized appointment reminders
         const mapping = getCalendarFieldMapping();
         const crmReminders = mapping.crmReminders;

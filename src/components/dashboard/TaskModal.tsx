@@ -19,13 +19,16 @@ import {
 } from 'lucide-react';
 import { useApp } from '@/src/context/AppContext';
 import { cn } from '@/src/lib/utils';
-import { useAssignableMembers, CrmTask } from '@/src/lib/tasksStore';
+import { useAssignableMembers, createTask, isoDay, CrmTask } from '@/src/lib/tasksStore';
+import { isSupabaseConfigured, newUuid } from '@/src/lib/supabase';
+import { useUnsavedGuard } from '@/src/hooks/useUnsavedGuard';
 
 interface TaskModalProps {
   isOpen: boolean;
   onClose: () => void;
   leadId?: string;
   leadName?: string;
+  leadClinicId?: string;
   onAddTask?: (task: any) => void;
   /** Quando informado, o modal abre em modo de edição desta tarefa. */
   editingTask?: CrmTask | null;
@@ -39,8 +42,8 @@ const QUICK_CATEGORIES = [
   { label: 'Confirmar Presença', icon: Calendar, prompt: 'Confirmar agendamento de consulta de avaliação' },
 ];
 
-export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask, editingTask, onUpdateTask }: TaskModalProps) {
-  const { addToast, user } = useApp();
+export default function TaskModal({ isOpen, onClose, leadId, leadName, leadClinicId, onAddTask, editingTask, onUpdateTask }: TaskModalProps) {
+  const { addToast, user, clinics, currentClinicId } = useApp();
   const members = useAssignableMembers(user ? { id: user.id, name: user.name } : null);
   const isEditing = Boolean(editingTask);
   const [loading, setLoading] = useState(false);
@@ -49,7 +52,7 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
   const [formData, setFormData] = useState({
     title: '',
     description: '',
-    dueDate: new Date().toISOString().split('T')[0],
+    dueDate: isoDay(),
     priority: 'medium' as 'low' | 'medium' | 'high' | 'urgent',
     category: 'WhatsApp Follow-up',
     responsible: '',
@@ -74,7 +77,7 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
         ...prev,
         title: '',
         description: '',
-        dueDate: new Date().toISOString().split('T')[0],
+        dueDate: isoDay(),
         priority: 'medium',
         responsible: user?.name || '',
         responsibleId: user?.id || ''
@@ -82,21 +85,28 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
     }
   }, [isOpen, editingTask?.id]);
 
+  const isDirty = isOpen && (editingTask
+    ? formData.title !== editingTask.title || formData.description !== (editingTask.description || '') || formData.dueDate !== (editingTask.dueDate || '').slice(0, 10) || formData.priority !== editingTask.priority || formData.responsible !== (editingTask.responsible || '')
+    : Boolean(formData.title.trim() || formData.description.trim()));
+  const guard = useUnsavedGuard(isDirty);
+  const requestClose = () => guard(() => {
+    setFormData(prev => ({ ...prev, title: '', description: '' }));
+    onClose();
+  });
+
   // Keyboard shortcut: ESC to close
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
-        onClose();
+        requestClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, requestClose]);
 
   const setRelativeDate = (daysToAdd: number) => {
-    const d = new Date();
-    d.setDate(d.getDate() + daysToAdd);
-    setFormData(prev => ({ ...prev, dueDate: d.toISOString().split('T')[0] }));
+    setFormData(prev => ({ ...prev, dueDate: isoDay(daysToAdd) }));
   };
 
   const handleSelectQuickCategory = (cat: typeof QUICK_CATEGORIES[0]) => {
@@ -157,42 +167,44 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
     }
 
     setLoading(true);
-    const newTask = {
-      id: 'task_' + Date.now().toString(36),
-      leadId,
-      leadName,
-      ...formData,
-      status: 'pending',
-      createdAt: new Date().toISOString()
+    const done = () => {
+      setLoading(false);
+      setFormData(prev => ({ ...prev, title: '', description: '', dueDate: isoDay(), priority: 'medium', category: 'WhatsApp Follow-up', responsible: user?.name || '', responsibleId: user?.id || '' }));
+      onClose();
     };
 
     if (onAddTask) {
-      onAddTask(newTask);
-    } else {
-      try {
-        const saved = localStorage.getItem('crm_tasks_data');
-        const list = saved ? JSON.parse(saved) : [];
-        list.unshift(newTask);
-        localStorage.setItem('crm_tasks_data', JSON.stringify(list));
-      } catch (err) {
-        console.error(err);
-      }
+      onAddTask({ leadId, leadName, ...formData });
+      done();
+      return;
     }
 
-    setTimeout(() => {
+    const wanted = leadClinicId || (currentClinicId !== 'all' ? currentClinicId : '');
+    const clinic = clinics.find(c => c.id === wanted) || clinics[0];
+    createTask({
+      id: isSupabaseConfigured() ? newUuid() : String(Date.now()),
+      title: formData.title.trim(),
+      description: formData.description,
+      responsible: formData.responsible || user?.name || 'Comercial',
+      responsibleId: formData.responsibleId || undefined,
+      clinic: clinic?.name || '',
+      clinicId: clinic?.id,
+      priority: formData.priority,
+      status: 'todo',
+      dueDate: formData.dueDate,
+      patientName: leadName,
+      leadId,
+      createdBy: user?.id,
+      createdByName: user?.name
+    }, user?.id).then(ok => {
+      if (!ok) {
+        setLoading(false);
+        addToast('Não foi possível salvar a tarefa no banco de dados.', 'error');
+        return;
+      }
       addToast('Tarefa criada com sucesso!', 'success');
-      setLoading(false);
-      onClose();
-      setFormData({ 
-        title: '', 
-        description: '', 
-        dueDate: new Date().toISOString().split('T')[0], 
-        priority: 'medium', 
-        category: 'WhatsApp Follow-up',
-        responsible: user?.name || '',
-        responsibleId: user?.id || ''
-      });
-    }, 400);
+      done();
+    });
   };
 
   if (!isOpen) return null;
@@ -205,7 +217,7 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          onClick={onClose}
+          onClick={requestClose}
           className="absolute inset-0 bg-slate-950/70 backdrop-blur-md"
         />
 
@@ -238,7 +250,7 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
             </div>
 
             <button 
-              onClick={onClose} 
+              onClick={requestClose} 
               className="w-9 h-9 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-all cursor-pointer"
               title="Fechar (Esc)"
             >
@@ -320,7 +332,7 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest ml-1">
-                  Prazo Limite *
+                  Dia de realizar a tarefa *
                 </label>
                 <div className="relative">
                   <Calendar size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -408,14 +420,19 @@ export default function TaskModal({ isOpen, onClose, leadId, leadName, onAddTask
                   ))}
                 </select>
               </div>
-              <p className="text-[10px] text-slate-400 ml-1">A tarefa aparece no painel de quem for escolhido, com lembrete perto do vencimento.</p>
+              <p className="text-[10px] text-slate-400 ml-1">Quem for escolhido recebe o aviso no dia marcado (com o CRM aberto).</p>
             </div>
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 ml-1">
+              {editingTask ? 'Criada por: ' : 'Será registrada como criada por: '}
+              <strong>{editingTask ? editingTask.createdByName || 'não registrado' : user?.name || '—'}</strong>
+            </p>
 
             {/* Actions */}
             <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={requestClose}
                 className="px-4 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
               >
                 Cancelar

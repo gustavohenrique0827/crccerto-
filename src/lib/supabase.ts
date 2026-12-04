@@ -158,6 +158,7 @@ export function rowToLead(row: any): DbLead {
     cep: row.cep || undefined,
     address: row.address || undefined,
     tags: row.tags || [],
+    saleDetails: row.sale_details || undefined,
     lastInteractionAt: row.updated_at || row.created_at,
     createdAt: row.created_at
   };
@@ -409,6 +410,37 @@ export async function updateLeadEverywhere(id: string, updates: Partial<DbLead>)
       fetch(`/api/leads/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updates) }).catch(() => {});
     } catch {}
   }
+  return true;
+}
+
+/** Grava procedimentos/pagamento. 'sem-coluna' = falta rodar a migration 20261203. */
+export async function saveLeadSale(id: string, sale: unknown): Promise<'ok' | 'sem-coluna' | 'erro'> {
+  const sb = getSupabase();
+  if (!sb) {
+    writeLocalLeads(readLocalLeads().map(l => (l.id === id ? { ...l, saleDetails: sale as any } : l)));
+    return 'ok';
+  }
+  const { data, error } = await sb.from('leads').update({ sale_details: sale }).eq('id', id).select('id');
+  if (isMissingColumn(error)) return 'sem-coluna';
+  if (error) console.error('Erro ao salvar venda no Supabase:', error.message);
+  return !error && data?.length ? 'ok' : 'erro';
+}
+
+/** Exclui o lead no banco e na tela. false se o banco recusou (ex.: sem permissão). */
+export async function deleteLeadEverywhere(id: string): Promise<boolean> {
+  const sb = getSupabase();
+  if (sb) {
+    // O RLS não devolve erro quando bloqueia: confere se a linha foi mesmo apagada
+    const { data, error } = await sb.from('leads').delete().eq('id', id).select('id');
+    if (error || !data?.length) {
+      console.error('Erro ao excluir lead no Supabase:', error?.message || 'nenhuma linha excluída');
+      return false;
+    }
+  } else {
+    fetch(`/api/leads/${id}`, { method: 'DELETE' }).catch(() => {});
+  }
+  writeLocalLeads(readLocalLeads().filter(l => l.id !== id));
+  window.dispatchEvent(new CustomEvent('crm_leads_updated'));
   return true;
 }
 

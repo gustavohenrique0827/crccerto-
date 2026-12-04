@@ -43,6 +43,7 @@ import KanbanColumn, { StageGoal } from './KanbanColumn';
 import KanbanCard from './KanbanCard';
 import ImportLeadsModal from './ImportLeadsModal';
 import { cn } from '@/src/lib/utils';
+import { useAssignableMembers } from '@/src/lib/tasksStore';
 import { exportToCSV } from '../../lib/exportUtils';
 import { useApp } from '../../context/AppContext';
 import { stageList, useFunnel } from '../../lib/funnelConfig';
@@ -92,12 +93,17 @@ const LEAD_PRIORITIES = [
   { id: 'low', label: 'Baixa' },
 ];
 
-const AVAILABLE_OWNERS = [
-  'Dr. Roberto Silva',
-  'Dra. Marina Costa',
-  'Sofia Mendes (CRC)',
-  'Lucas Duarte (CRC)'
-];
+const normalize = (v?: string | null) => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
+/** Nome, telefone (com ou sem máscara), tag ou procedimento, sem diferenciar acentos. */
+function leadMatches(lead: Lead, term: string) {
+  const q = normalize(term);
+  const digits = term.replace(/\D/g, '');
+  return normalize(lead.name).includes(q) ||
+    (digits.length >= 4 && String(lead.whatsapp || lead.phone || '').replace(/\D/g, '').includes(digits)) ||
+    (lead.tags || []).some(t => normalize(t).includes(q)) ||
+    normalize(lead.procedureType).includes(q);
+}
 
 interface PipelineProps {
   globalSearchTerm?: string;
@@ -106,7 +112,8 @@ interface PipelineProps {
 }
 
 export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'all', onLeadClick }: PipelineProps) {
-  const { addToast, refreshLeads, currentClinic } = useApp();
+  const { addToast, refreshLeads, currentClinic, user } = useApp();
+  const teamMembers = useAssignableMembers(user ? { id: user.id, name: user.name } : null);
   useAutoLabelSync(selectedClinicId && selectedClinicId !== 'all' ? selectedClinicId : (currentClinic?.id || ''), refreshLeads);
   const funnelVersion = useFunnel();
   const [stages, setStages] = useState(buildStages);
@@ -219,14 +226,17 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
   };
 
   const effectiveSearch = localSearch || globalSearchTerm;
+  const [isResultsOpen, setIsResultsOpen] = useState(false);
+  const inClinic = (lead: Lead) => selectedClinicId === 'all' || lead.clinicId === selectedClinicId;
+
+  // Resultado imediato da busca: ignora os demais filtros e diz em que etapa cada lead está
+  const searchResults = effectiveSearch.trim()
+    ? leads.filter(l => inClinic(l) && leadMatches(l, effectiveSearch))
+        .sort((a, b) => Number(normalize(b.name).includes(normalize(effectiveSearch))) - Number(normalize(a.name).includes(normalize(effectiveSearch))))
+    : [];
   
   const filteredLeads = leads.filter(lead => {
-    const matchesSearch = 
-      lead.name.toLowerCase().includes(effectiveSearch.toLowerCase()) ||
-      lead.whatsapp.toLowerCase().includes(effectiveSearch.toLowerCase()) ||
-      lead.tags.some(t => t.toLowerCase().includes(effectiveSearch.toLowerCase())) ||
-      (lead.procedureType && lead.procedureType.toLowerCase().includes(effectiveSearch.toLowerCase()));
-      
+    const matchesSearch = !effectiveSearch.trim() || leadMatches(lead, effectiveSearch);
     const matchesClinic = selectedClinicId === 'all' || lead.clinicId === selectedClinicId;
     const matchesStage = selectedStageFilter === 'all' || lead.status === selectedStageFilter;
     const matchesPriority = selectedPriorityFilter === 'all' || lead.priority === selectedPriorityFilter;
@@ -243,6 +253,32 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
 
     return matchesSearch && matchesClinic && matchesStage && matchesPriority && matchesSource && matchesOwner && matchesDate && matchesValue && matchesTag;
   });
+
+  // Leva o quadro até a coluna e o card do lead
+  const locateLead = (leadId: string) => {
+    setFocusedLeadId(leadId);
+    requestAnimationFrame(() => {
+      // Rola só o quadro (e a coluna), sem arrastar a página inteira como o scrollIntoView faz
+      const board = boardRef.current;
+      const card = board?.querySelector<HTMLElement>(`[data-kanban-card="${leadId}"]`);
+      if (!board || !card) return;
+      const c = card.getBoundingClientRect();
+      const b = board.getBoundingClientRect();
+      board.scrollTo({ left: board.scrollLeft + c.left - b.left - (b.width - c.width) / 2, behavior: 'smooth' });
+      const column = card.closest<HTMLElement>('.overflow-y-auto');
+      if (column && board.contains(column)) {
+        const r = column.getBoundingClientRect();
+        column.scrollTo({ top: column.scrollTop + c.top - r.top - (r.height - c.height) / 2, behavior: 'smooth' });
+      }
+    });
+  };
+
+  const firstMatchId = searchResults[0]?.id;
+  useEffect(() => {
+    if (!firstMatchId || viewMode !== 'kanban') return;
+    const timer = setTimeout(() => locateLead(firstMatchId), 350);
+    return () => clearTimeout(timer);
+  }, [firstMatchId, effectiveSearch, viewMode]);
 
   // Opções reais, tiradas dos leads carregados
   const sourceOptions = Array.from(new Set(leads.map(l => l.sourceId).filter(Boolean))).sort();
@@ -465,9 +501,45 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
               type="text" 
               placeholder="Buscar por nome, WhatsApp, tag..."
               value={localSearch}
-              onChange={(e) => setLocalSearch(e.target.value)}
+              onChange={(e) => { setLocalSearch(e.target.value); setIsResultsOpen(true); }}
+              onFocus={() => setIsResultsOpen(true)}
+              onBlur={() => setTimeout(() => setIsResultsOpen(false), 200)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && firstMatchId) locateLead(firstMatchId); if (e.key === 'Escape') setIsResultsOpen(false); }}
               className="w-full pl-9 pr-3 py-1.5 bg-[var(--color-surface-sunken)] border border-[var(--color-border-default)] rounded-[var(--radius-control)] text-xs text-[var(--color-text-primary)] placeholder:text-[var(--color-text-faint)] outline-none focus:ring-2 focus:ring-[var(--color-primary-blue)]/50"
             />
+            {isResultsOpen && localSearch.trim() && (
+              <div className="absolute right-0 top-full mt-1 w-80 max-w-[90vw] max-h-80 overflow-y-auto custom-scrollbar z-50 bg-[var(--color-surface-elevated)] border border-[var(--color-border-default)] rounded-[var(--radius-panel)] shadow-[var(--shadow-panel)] py-1">
+                {searchResults.length === 0 && <p className="px-3 py-2 text-xs text-[var(--color-text-faint)]">Nenhum lead encontrado nesta unidade.</p>}
+                {searchResults.slice(0, 20).map(lead => {
+                  const stage = stages.find(s => s.id === lead.status);
+                  return (
+                    <div key={lead.id} className="flex items-center gap-2 px-3 py-2 hover:bg-[var(--color-surface-sunken)]">
+                      <button
+                        type="button"
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => {
+                          setIsResultsOpen(false);
+                          if (viewMode !== 'kanban') { handleOpenDetail(lead); return; }
+                          // Se algum filtro estiver escondendo o lead, limpa para ele aparecer
+                          if (!filteredLeads.some(l => l.id === lead.id)) handleClearFilters();
+                          setTimeout(() => locateLead(lead.id), 100);
+                        }}
+                        className="flex-1 min-w-0 text-left cursor-pointer"
+                      >
+                        <span className="block truncate text-xs font-bold text-[var(--color-text-primary)]">{lead.name}</span>
+                        <span className="flex items-center gap-1.5 text-[11px] text-[var(--color-text-faint)]">
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ background: stage?.colorValue }} />
+                          Etapa: <strong className="text-[var(--color-text-primary)]">{stage?.label || lead.status}</strong>
+                        </span>
+                      </button>
+                      <button type="button" onMouseDown={e => e.preventDefault()} onClick={() => { setIsResultsOpen(false); handleOpenDetail(lead); }} className="text-[11px] font-bold text-[var(--color-primary-blue)] hover:underline cursor-pointer">
+                        Abrir ficha
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Filter Dropdown */}
@@ -757,6 +829,7 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
                       onOpenDetail={handleOpenDetail}
                       onStatusChange={handleStatusChange}
                       focusedLeadId={focusedLeadId}
+                      teamMembers={teamMembers}
                       isCompact={isCompact}
                       columnWidth={columnWidth}
                       isDraggingLead={isDraggingLead}
@@ -881,7 +954,7 @@ export default function Pipeline({ globalSearchTerm = '', selectedClinicId = 'al
                     <div className="px-2 py-1 text-[9px] font-bold text-[var(--color-text-faint)] uppercase border-b border-[var(--color-border-subtle)] mb-1">
                       Responsável:
                     </div>
-                    {AVAILABLE_OWNERS.map(owner => (
+                    {teamMembers.map(({ name: owner }) => (
                       <button
                         key={owner}
                         onClick={() => {

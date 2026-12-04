@@ -459,11 +459,12 @@ export default function App() {
         leadName={selectedLeadForTask?.name}
       />
 
-      <NewLeadModal
+      {/* Montado só quando aberto: todo "novo lead" começa em branco */}
+      {isNewLeadModalOpen && <NewLeadModal
         isOpen={isNewLeadModalOpen}
         onClose={() => setIsNewLeadModalOpen(false)}
         onAddLead={handleAddLead}
-      />
+      />}
 
       <Suspense fallback={null}>
       <NewClinicModal

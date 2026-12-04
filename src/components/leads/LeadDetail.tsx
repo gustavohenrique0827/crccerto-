@@ -43,7 +43,13 @@ import {
 import { Lead } from '@/src/types';
 import { cn } from '@/src/lib/utils';
 import { useApp } from '@/src/context/AppContext';
-import { fetchLeadTimelineFromDb, LeadTimelineItem, updateLeadEverywhere, addLeadNote, deleteLeadNote, isSupabaseConfigured, isUuid, formatPhoneBR } from '@/src/lib/supabase';
+import { fetchLeadTimelineFromDb, LeadTimelineItem, updateLeadEverywhere, addLeadNote, deleteLeadNote, isSupabaseConfigured, isUuid, newUuid, formatPhoneBR, saveLeadSale, deleteLeadEverywhere } from '@/src/lib/supabase';
+import { useTasks, useAssignableMembers, saveTaskToDb, isoDay, dueState, CrmTask } from '@/src/lib/tasksStore';
+import TaskModal from '../dashboard/TaskModal';
+import SalePanel from './SalePanel';
+import { SaleDetails, emptySale, closedTotal, saleSummary } from '@/src/lib/sale';
+import { ageLabel, formatCep, lookupCep } from '@/src/lib/person';
+import { useUnsavedGuard } from '@/src/hooks/useUnsavedGuard';
 
 interface LeadDetailProps {
   isOpen: boolean;
@@ -53,7 +59,7 @@ interface LeadDetailProps {
 
 const SOURCE_OPTIONS = ['Meta Ads', 'Google Ads', 'Instagram', 'Facebook', 'WhatsApp', 'Site', 'Indicação', 'Manual / CRM'];
 
-const EDITABLE_FIELDS = ['name', 'whatsapp', 'phone', 'email', 'birthDate', 'cpf', 'cep', 'address', 'procedureType', 'sourceId', 'estimatedValue'] as const;
+const EDITABLE_FIELDS = ['name', 'whatsapp', 'phone', 'email', 'birthDate', 'cpf', 'cep', 'address', 'procedureType', 'sourceId', 'estimatedValue', 'responsibleName'] as const;
 
 export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDetailProps) {
   const { addToast, currentClinic, clinics, setActiveTab: navigateTo, user, openMessaging } = useApp();
@@ -83,7 +89,8 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
       address: lead.address || '',
       procedureType: lead.procedureType || '',
       sourceId: lead.sourceId || '',
-      estimatedValue: lead.estimatedValue ? String(lead.estimatedValue) : ''
+      estimatedValue: lead.estimatedValue ? String(lead.estimatedValue) : '',
+      responsibleName: lead.responsibleName || ''
     });
   }, [lead?.id, leadProp, overrides]);
 
@@ -128,7 +135,8 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
       address: lead.address || '',
       procedureType: lead.procedureType || '',
       sourceId: lead.sourceId || '',
-      estimatedValue: lead.estimatedValue ? String(lead.estimatedValue) : ''
+      estimatedValue: lead.estimatedValue ? String(lead.estimatedValue) : '',
+      responsibleName: lead.responsibleName || ''
     });
     setIsEditing(false);
   };
@@ -201,12 +209,21 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
     return saved ? JSON.parse(saved) : [];
   });
 
-  // Tasks State
-  const [taskTitle, setTaskTitle] = useState('');
-  const [tasks, setTasks] = useState<{id: string, title: string, date: string, status: 'pending' | 'completed'}[]>(() => {
-    const saved = localStorage.getItem(`lead_tasks_${lead?.id}`);
-    return saved ? JSON.parse(saved) : [];
-  });
+  // Tarefas do lead: as mesmas da tela de Tarefas (banco), com o mesmo formulário
+  const { tasks: allTasks, saveTask, removeTask } = useTasks();
+  const tasks = useMemo(
+    () => allTasks.filter(t => t.leadId === leadProp?.id).sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || '')),
+    [allTasks, leadProp?.id]
+  );
+  const pendingTasks = tasks.filter(t => t.status !== 'completed' && t.status !== 'cancelled');
+  const [isTaskFormOpen, setIsTaskFormOpen] = useState(false);
+  const [editingTask, setEditingTask] = useState<CrmTask | null>(null);
+  const members = useAssignableMembers(user ? { id: user.id, name: user.name } : null);
+
+  // Venda concluída
+  const [sale, setSale] = useState<SaleDetails>(emptySale);
+  const [saleDirty, setSaleDirty] = useState(false);
+  const [savingSale, setSavingSale] = useState(false);
 
   const reloadTimeline = React.useCallback(async () => {
     if (!lead) return;
@@ -257,9 +274,6 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
     if (lead) {
       const savedNotes = localStorage.getItem(`lead_notes_${lead.id}`);
       setNotes(savedNotes ? JSON.parse(savedNotes) : []);
-      
-      const savedTasks = localStorage.getItem(`lead_tasks_${lead.id}`);
-      setTasks(savedTasks ? JSON.parse(savedTasks) : []);
 
       // Background validation service for duplicate check in CRM
       try {
@@ -288,16 +302,66 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
     }
   }, [lead]);
 
+  useEffect(() => {
+    setActiveTab('info');
+  }, [leadProp?.id, isOpen]);
+
+  useEffect(() => {
+    setSale({ ...emptySale(), ...(lead?.saleDetails || {}) });
+    setSaleDirty(false);
+    setNoteContent('');
+  }, [leadProp?.id, isOpen]);
+
+  // Tarefas antigas da ficha ficavam só neste navegador: sobe para o banco uma única vez
+  useEffect(() => {
+    if (!isOpen || !leadProp) return;
+    const key = `lead_tasks_${leadProp.id}`;
+    const old: any[] = JSON.parse(localStorage.getItem(key) || '[]');
+    if (!old.length) return;
+    localStorage.removeItem(key);
+    (async () => {
+      const failed: any[] = [];
+      for (const t of old) {
+        const ok = await saveTaskToDb({
+          id: isSupabaseConfigured() ? newUuid() : String(t.id),
+          title: t.title,
+          description: '',
+          responsible: user?.name || '',
+          responsibleId: user?.id,
+          clinic: '',
+          clinicId: leadProp.clinicId,
+          priority: 'medium',
+          status: t.status === 'completed' ? 'completed' : 'todo',
+          dueDate: t.date || isoDay(),
+          patientName: leadProp.name,
+          leadId: leadProp.id
+        }, user?.id);
+        if (!ok) failed.push(t);
+      }
+      if (failed.length) localStorage.setItem(key, JSON.stringify(failed));
+      window.dispatchEvent(new Event('crm_tasks_updated'));
+    })();
+  }, [isOpen, leadProp?.id]);
+
+  const guard = useUnsavedGuard(isOpen && ((isEditing && isDirty) || Boolean(noteContent.trim()) || saleDirty));
+  const requestClose = () => guard(() => {
+    setIsEditing(false);
+    setOverrides(prev => ({ ...prev }));
+    setNoteContent('');
+    setSaleDirty(false);
+    onClose();
+  });
+
   // Keyboard shortcut: ESC to close
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isOpen) {
-        onClose();
+      if (e.key === 'Escape' && isOpen && !isTaskFormOpen) {
+        requestClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, isTaskFormOpen, requestClose]);
 
   const handleQuickAction = (type: 'call' | 'whatsapp' | 'email') => {
     if (!lead) return;
@@ -346,30 +410,52 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
     addToast('Nota salva com sucesso!', 'success');
   };
 
-  const addTask = () => {
-    if (!taskTitle.trim() || !lead) return;
-    
-    const newTask = {
-      id: Math.random().toString(36).substr(2, 9),
-      title: taskTitle,
-      date: new Date().toISOString().split('T')[0],
-      status: 'pending' as const
-    };
-    
-    const updatedTasks = [newTask, ...tasks];
-    setTasks(updatedTasks);
-    localStorage.setItem(`lead_tasks_${lead.id}`, JSON.stringify(updatedTasks));
-    setTaskTitle('');
-    addToast('Tarefa associada ao lead!', 'success');
+  const persistTask = async (task: CrmTask, message: string) => {
+    const ok = await saveTask(task, user?.id);
+    addToast(ok ? message : 'Não foi possível salvar a tarefa no banco de dados.', ok ? 'success' : 'error');
   };
 
-  const toggleTaskStatus = (id: string) => {
+  const handleDeleteTask = async (id: string) => {
+    if (!window.confirm('Excluir esta tarefa?')) return;
+    const ok = await removeTask(id);
+    addToast(ok ? 'Tarefa excluída.' : 'Não foi possível excluir a tarefa.', ok ? 'info' : 'error');
+  };
+
+  const handleDeleteLead = async () => {
     if (!lead) return;
-    const updatedTasks = tasks.map(t => 
-      t.id === id ? { ...t, status: t.status === 'pending' ? 'completed' : 'pending' } : t
-    );
-    setTasks(updatedTasks as any);
-    localStorage.setItem(`lead_tasks_${lead.id}`, JSON.stringify(updatedTasks));
+    if (!window.confirm(`Apagar o lead "${lead.name}"? Essa ação não pode ser desfeita.`)) return;
+    const ok = await deleteLeadEverywhere(lead.id);
+    if (ok) {
+      addToast('Lead apagado.', 'success');
+      onClose();
+    } else {
+      addToast('Não foi possível apagar este lead. Verifique se você tem permissão.', 'error');
+    }
+  };
+
+  const handleSaveSale = async () => {
+    if (!lead) return;
+    const total = closedTotal(sale);
+    setSavingSale(true);
+    const result = await saveLeadSale(lead.id, sale);
+    const valueOk = result !== 'erro' && await updateLeadEverywhere(lead.id, { estimatedValue: total });
+    const noted = valueOk && useDbNotes ? await addLeadNote(lead.id, saleSummary(sale), isoDay(), user?.id) : false;
+    setSavingSale(false);
+    if (!valueOk) {
+      addToast('Não foi possível salvar a venda no banco de dados.', 'error');
+      return;
+    }
+    setOverrides(prev => ({ ...prev, estimatedValue: total, ...(result === 'ok' ? { saleDetails: sale } : {}) }));
+    if (noted) reloadTimeline();
+    if (result === 'ok') {
+      setSaleDirty(false);
+      addToast('Venda salva.', 'success');
+    } else if (noted) {
+      setSaleDirty(false);
+      addToast('Valor salvo e venda anotada no Histórico. A lista editável ainda precisa da atualização do banco.', 'info');
+    } else {
+      addToast('Valor salvo, mas a lista de procedimentos não: falta a atualização do banco.', 'error');
+    }
   };
 
   if (!lead) return null;
@@ -461,7 +547,7 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onClick={requestClose}
             className="fixed inset-0 bg-slate-950/70 backdrop-blur-md z-[100]"
           />
           <div className="fixed inset-0 z-[101] flex items-center justify-center p-3 sm:p-6 pointer-events-none">
@@ -489,7 +575,7 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                       {lead.status.replace('_', ' ')}
                     </span>
                     <span className="text-[10px] text-slate-400 font-bold uppercase tracking-widest">
-                      {lead.procedureType || 'Implante Verão'}
+                      {lead.procedureType || 'Sem procedimento'}
                     </span>
                   </div>
                 </div>
@@ -516,8 +602,18 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                   {isRecording ? <Square size={12} fill="currentColor" /> : <Mic size={12} />}
                   {isRecording ? `${Math.floor(recordingTime / 60)}:${(recordingTime % 60).toString().padStart(2, '0')}` : "Voz"}
                 </button>
+                <button
+                  onClick={handleDeleteLead}
+                  title="Apagar lead"
+                  aria-label="Apagar lead"
+                  className="flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-bold text-slate-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors cursor-pointer"
+                >
+                  <Trash2 size={16} />
+                  <span className="hidden sm:inline">Apagar</span>
+                </button>
                 <button 
-                  onClick={onClose}
+                  onClick={requestClose}
+                  title="Fechar"
                   className="p-2 bg-red-50 dark:bg-red-900/20 rounded-xl text-red-500 hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors"
                 >
                   <X size={18} />
@@ -547,7 +643,7 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
               </div>
               <div className="p-3">
                 <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-0.5">Tarefas</span>
-                <span className="text-[10px] font-bold text-slate-800 dark:text-slate-200 block">{tasks.filter(t => t.status === 'pending').length}</span>
+                <span className="text-[10px] font-bold text-slate-800 dark:text-slate-200 block">{pendingTasks.length}</span>
               </div>
             </div>
 
@@ -572,7 +668,6 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
 
             {/* Tab Content */}
             <div className="flex-1 overflow-y-auto p-5 custom-scrollbar bg-white dark:bg-slate-950 space-y-5">
-              <AnimatePresence mode="wait">
                 {activeTab === 'info' && (
                   <motion.div
                     key="info"
@@ -632,7 +727,7 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                           <input type="email" value={draft.email ?? ''} onChange={e => setDraft(d => ({ ...d, email: e.target.value }))} readOnly={!isEditing} className={cn("w-full bg-transparent text-xs font-bold text-slate-800 dark:text-white outline-none", isEditing ? "focus:text-blue-600" : "cursor-default")} />
                         </label>
                         <label className="bg-white dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800 block ">
-                          <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-1">Data de Nascimento</span>
+                          <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-1">Data de Nascimento{ageLabel(draft.birthDate) && <span className="ml-1 text-blue-600 normal-case">({ageLabel(draft.birthDate)})</span>}</span>
                           <input type="date" value={draft.birthDate ?? ''} onChange={e => setDraft(d => ({ ...d, birthDate: e.target.value }))} readOnly={!isEditing} className={cn("w-full bg-transparent text-xs font-bold text-slate-800 dark:text-white outline-none", isEditing ? "focus:text-blue-600" : "cursor-default")} />
                         </label>
                         <label className="bg-white dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800 block ">
@@ -641,7 +736,12 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                         </label>
                         <label className="bg-white dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800 block ">
                           <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-1">CEP</span>
-                          <input type="text" value={draft.cep ?? ''} onChange={e => setDraft(d => ({ ...d, cep: e.target.value }))} readOnly={!isEditing} className={cn("w-full bg-transparent text-xs font-bold text-slate-800 dark:text-white outline-none", isEditing ? "focus:text-blue-600" : "cursor-default")} />
+                          <input type="text" value={draft.cep ?? ''} onChange={async e => {
+                            const cep = formatCep(e.target.value);
+                            setDraft(d => ({ ...d, cep }));
+                            const found = await lookupCep(cep);
+                            if (found) setDraft(d => ({ ...d, address: found.address }));
+                          }} readOnly={!isEditing} className={cn("w-full bg-transparent text-xs font-bold text-slate-800 dark:text-white outline-none", isEditing ? "focus:text-blue-600" : "cursor-default")} />
                         </label>
                         <label className="bg-white dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800 block ">
                           <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-1">Procedimento de interesse</span>
@@ -652,6 +752,15 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                           <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-1">Endereço Completo</span>
                           <input type="text" value={draft.address ?? ''} onChange={e => setDraft(d => ({ ...d, address: e.target.value }))} readOnly={!isEditing} className={cn("w-full bg-transparent text-xs font-bold text-slate-800 dark:text-white outline-none", isEditing ? "focus:text-blue-600" : "cursor-default")} />
                         </label>
+
+                      <label className="bg-white dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800 block">
+                        <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block mb-1">Responsável comercial</span>
+                        <select value={draft.responsibleName ?? ''} disabled={!isEditing} onChange={e => setDraft(d => ({ ...d, responsibleName: e.target.value }))} className="w-full bg-transparent text-xs font-bold text-slate-800 dark:text-white outline-none disabled:appearance-none disabled:cursor-default">
+                          <option value="">Sem responsável</option>
+                          {draft.responsibleName && !members.some(m => m.name === draft.responsibleName) && <option value={draft.responsibleName}>{draft.responsibleName}</option>}
+                          {members.map(m => <option key={m.id || m.name} value={m.name}>{m.name}</option>)}
+                        </select>
+                      </label>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div className="bg-white dark:bg-slate-950 p-3 rounded-xl border border-slate-100 dark:border-slate-800">
@@ -804,73 +913,58 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                     exit={{ opacity: 0, x: -10 }}
                     className="space-y-6"
                   >
-                    <div className="bg-slate-50 dark:bg-slate-900 p-6 rounded-2xl border border-slate-100 dark:border-slate-800">
-                      <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-4">Nova Tarefa para este Lead</h3>
-                      <div className="flex gap-2">
-                        <input 
-                          type="text" 
-                          value={taskTitle}
-                          onChange={(e) => setTaskTitle(e.target.value)}
-                          placeholder="Ex: Ligar para confirmar horário..."
-                          className="flex-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2 text-xs outline-none focus:ring-2 focus:ring-blue-500 dark:text-white"
-                        />
-                        <button 
-                          onClick={addTask}
-                          className="bg-blue-600 text-white px-4 py-2 rounded-xl font-bold text-xs hover:bg-blue-700 transition-colors flex items-center gap-2"
-                        >
-                          <Plus size={16} />
-                          Adicionar
-                        </button>
-                      </div>
-                    </div>
+                    <button
+                      onClick={() => { setEditingTask(null); setIsTaskFormOpen(true); }}
+                      className="w-full bg-blue-600 text-white px-4 py-3 rounded-xl font-bold text-xs hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Plus size={16} />
+                      Nova tarefa (escolher dia e responsável)
+                    </button>
 
                     <div className="space-y-4">
                       <div className="flex items-center justify-between">
-                        <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest">Agendamentos e Pendências</h3>
-                        <div className="flex gap-2">
-                          <span className="px-2 py-0.5 bg-blue-50 dark:bg-blue-900/30 text-blue-600 text-[8px] font-bold uppercase rounded-md">{(tasks || []).filter(t => t.status === 'pending').length} Pendentes</span>
-                        </div>
+                        <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest">Tarefas deste lead</h3>
+                        <span className="px-2 py-0.5 bg-blue-50 dark:bg-blue-900/30 text-blue-600 text-[8px] font-bold uppercase rounded-md">{pendingTasks.length} Pendentes</span>
                       </div>
 
                       <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-2xl overflow-hidden">
-                        {(tasks || []).map((task) => (
-                          <div 
-                            key={task.id} 
-                            className={cn(
-                              "p-4 flex items-center justify-between transition-colors",
-                              task.status === 'completed' ? "bg-slate-50/50 dark:bg-slate-900/20" : "bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800"
-                            )}
-                          >
-                            <div className="flex items-center gap-3">
-                              <button 
-                                onClick={() => toggleTaskStatus(task.id)}
-                                className={cn(
-                                  "w-5 h-5 rounded-md border-2 transition-all flex items-center justify-center",
-                                  task.status === 'completed' 
-                                    ? "bg-emerald-500 border-emerald-500 text-white" 
-                                    : "border-slate-200 dark:border-slate-700 hover:border-blue-500"
-                                )}
-                              >
-                                {task.status === 'completed' && <CheckCircle2 size={12} />}
-                              </button>
-                              <div>
-                                <p className={cn(
-                                  "text-xs font-bold",
-                                  task.status === 'completed' ? "text-slate-400 line-through" : "text-slate-800 dark:text-white"
-                                )}>
-                                  {task.title}
-                                </p>
-                                <div className="flex items-center gap-2 mt-1">
-                                  <Calendar size={10} className="text-slate-400" />
-                                  <span className="text-[10px] text-slate-400 font-medium">Data: {new Date(task.date).toLocaleDateString('pt-BR')}</span>
+                        {tasks.map((task) => {
+                          const done = task.status === 'completed';
+                          const due = dueState(task);
+                          return (
+                            <div key={task.id} className="p-4 flex items-center justify-between gap-3 bg-white dark:bg-slate-900">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <button
+                                  onClick={() => persistTask({ ...task, status: done ? 'todo' : 'completed' }, done ? 'Tarefa reaberta.' : 'Tarefa concluída.')}
+                                  title={done ? 'Reabrir' : 'Concluir'}
+                                  className={cn("w-5 h-5 shrink-0 rounded-md border-2 flex items-center justify-center cursor-pointer", done ? "bg-emerald-500 border-emerald-500 text-white" : "border-slate-200 dark:border-slate-700 hover:border-blue-500")}
+                                >
+                                  {done && <CheckCircle2 size={12} />}
+                                </button>
+                                <div className="min-w-0">
+                                  <p className={cn("text-xs font-bold", done ? "text-slate-400 line-through" : "text-slate-800 dark:text-white")}>{task.title}</p>
+                                  <p className={cn("text-[10px] font-medium mt-1 flex items-center gap-1", due === 'overdue' ? "text-rose-600" : due === 'today' ? "text-amber-600" : "text-slate-400")}>
+                                    <Calendar size={10} />
+                                    Dia: {task.dueDate ? task.dueDate.split('-').reverse().join('/') : '—'}
+                                    {due === 'overdue' && ' (atrasada)'}{due === 'today' && ' (hoje)'}
+                                  </p>
+                                  <p className="text-[10px] text-slate-400 mt-0.5">
+                                    Responsável: <strong>{task.responsible || '—'}</strong>
+                                    {task.createdByName && <> · Criada por {task.createdByName}</>}
+                                  </p>
                                 </div>
                               </div>
+                              <div className="flex shrink-0">
+                                <button onClick={() => { setEditingTask(task); setIsTaskFormOpen(true); }} title="Editar tarefa" className="p-1.5 text-slate-300 hover:text-blue-600 cursor-pointer">
+                                  <MoreVertical size={14} />
+                                </button>
+                                <button onClick={() => handleDeleteTask(task.id)} title="Excluir tarefa" className="p-1.5 text-slate-300 hover:text-rose-600 cursor-pointer">
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
                             </div>
-                            <button className="p-1.5 text-slate-300 hover:text-slate-600 dark:hover:text-slate-100 transition-colors">
-                              <MoreVertical size={14} />
-                            </button>
-                          </div>
-                        ))}
+                          );
+                        })}
 
                         {tasks.length === 0 && (
                           <div className="p-8 text-center text-slate-400">
@@ -941,7 +1035,7 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                         <TrendingUp size={120} />
                       </div>
                       <div className="relative z-10">
-                        <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-blue-400 mb-1">Ticket Estimado</p>
+                        <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-blue-400 mb-1">{lead.status === 'vendido' ? 'Valor fechado' : 'Valor do tratamento'}</p>
                         <h3 className="text-3xl font-bold mb-4">
                           {lead.estimatedValue ? `R$ ${lead.estimatedValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}` : 'R$ 0,00'}
                         </h3>
@@ -958,19 +1052,13 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                       </div>
                     </div>
 
-                    <div className="space-y-4">
-                      <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest flex items-center justify-between">
-                        Itens do Orçamento
-                        <button className="p-1.5 bg-blue-50 dark:bg-blue-900/30 text-blue-600 rounded-lg hover:bg-blue-100 transition-colors">
-                          <Plus size={14} />
-                        </button>
-                      </h3>
-                      <div className="p-8 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-center text-slate-400">
-                        <ClipboardList size={32} className="mx-auto mb-2 opacity-30" />
-                        <p className="text-xs font-bold text-slate-600 dark:text-slate-300">Nenhum item adicionado ao orçamento</p>
-                        <p className="text-[10px] text-slate-400 mt-1">Clique no botão "+" acima para adicionar procedimentos e valores.</p>
-                      </div>
-                    </div>
+                    <SalePanel
+                      sale={sale}
+                      onChange={next => { setSale(next); setSaleDirty(true); }}
+                      onSave={handleSaveSale}
+                      saving={savingSale}
+                      dirty={saleDirty}
+                    />
                   </motion.div>
                 )}
 
@@ -1065,7 +1153,6 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
                     </div>
                   </motion.div>
                 )}
-              </AnimatePresence>
             </div>
 
             {/* Quick Actions Floating Menu */}
@@ -1094,6 +1181,18 @@ export default function LeadDetail({ isOpen, onClose, lead: leadProp }: LeadDeta
             </div>
           </motion.div>
           </div>
+
+          {isTaskFormOpen && (
+            <TaskModal
+              isOpen
+              onClose={() => { setIsTaskFormOpen(false); setEditingTask(null); }}
+              leadId={lead.id}
+              leadName={lead.name}
+              leadClinicId={lead.clinicId}
+              editingTask={editingTask}
+              onUpdateTask={task => persistTask(task, 'Tarefa atualizada.')}
+            />
+          )}
 
           {/* Quick Action Template Modal */}
           {quickActionModal.isOpen && (
