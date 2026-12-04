@@ -29,6 +29,10 @@ import { LeadStatus } from '../../types';
 import { useLeadTracking } from '../../hooks/useLeadTracking';
 import { useApp } from '../../context/AppContext';
 import { checkLeadDuplicateInDb, DuplicateCheckResult } from '../../lib/supabase';
+import { PROCEDURES } from '../../lib/procedures';
+import { ageLabel, formatCep, lookupCep } from '../../lib/person';
+import { useAssignableMembers } from '../../lib/tasksStore';
+import { useUnsavedGuard } from '../../hooks/useUnsavedGuard';
 
 interface NewLeadModalProps {
   isOpen: boolean;
@@ -36,19 +40,9 @@ interface NewLeadModalProps {
   onAddLead: (lead: any) => void;
 }
 
-const POPULAR_PROCEDURES = [
-  { name: 'Implante Dentário', value: 3500, category: 'Cirurgia' },
-  { name: 'Ortodontia / Invisalign', value: 4200, category: 'Ortodontia' },
-  { name: 'Clareamento Dental Laser', value: 1200, category: 'Estética' },
-  { name: 'Harmonização Facial (Botox)', value: 2800, category: 'Estética' },
-  { name: 'Prótese Protocolo', value: 8500, category: 'Reabilitação' },
-  { name: 'Lentes de Contato Dental', value: 6000, category: 'Estética' },
-  { name: 'Limpeza & Profilaxia', value: 350, category: 'Clínica Geral' },
-  { name: 'Tratamento de Canal (Endo)', value: 950, category: 'Clínica Geral' }
-];
-
 export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModalProps) {
-  const { clinics, currentClinicId, addToast } = useApp();
+  const { clinics, currentClinicId, addToast, user } = useApp();
+  const members = useAssignableMembers(user ? { id: user.id, name: user.name } : null);
   const { trackingData, enrichLeadWithTracking } = useLeadTracking();
   
   const [activeSection, setActiveSection] = useState<'dados' | 'procedimentos' | 'origem'>('dados');
@@ -75,12 +69,12 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
     clinicId: initialClinic,
     sourceId: trackingData.source || 'Meta Ads',
     sourceMedium: trackingData.medium || 'cpc',
-    campaignId: trackingData.campaign || 'campanha_geral',
+    campaignId: trackingData.campaign || '',
     status: LeadStatus.NEW,
-    estimatedValue: 2500,
-    procedureType: 'Avaliação Inicial',
+    estimatedValue: 0,
+    procedureType: '',
     priority: 'medium' as 'low' | 'medium' | 'high' | 'urgent',
-    responsibleName: 'Equipe Comercial',
+    responsibleName: '',
     tags: [] as string[]
   });
 
@@ -143,51 +137,39 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
     return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
   };
 
-  const formatCep = (val: string) => {
-    const digits = val.replace(/\D/g, '').slice(0, 8);
-    if (digits.length <= 5) return digits;
-    return `${digits.slice(0, 5)}-${digits.slice(5)}`;
-  };
-
-  // Automated ViaCEP lookup
+  // Busca automática do endereço pelo CEP
   const handleCepChange = async (val: string) => {
     const formatted = formatCep(val);
     setFormData(prev => ({ ...prev, cep: formatted }));
-
-    const rawCep = formatted.replace(/\D/g, '');
-    if (rawCep.length === 8) {
-      setLoadingCep(true);
-      try {
-        const res = await fetch(`https://viacep.com.br/ws/${rawCep}/json/`);
-        const data = await res.json();
-        if (!data.erro) {
-          const autoAddress = `${data.logradouro || ''}, , ${data.bairro || ''}`;
-          setFormData(prev => ({
-            ...prev,
-            address: autoAddress,
-            city: data.localidade || '',
-            state: data.uf || ''
-          }));
-          addToast(`Endereço localizado: ${data.localidade}/${data.uf}`, 'info');
-        }
-      } catch (err) {
-        console.warn('Erro ao consultar ViaCEP:', err);
-      } finally {
-        setLoadingCep(false);
-      }
+    if (formatted.replace(/\D/g, '').length !== 8) return;
+    setLoadingCep(true);
+    const found = await lookupCep(formatted);
+    setLoadingCep(false);
+    if (found) {
+      setFormData(prev => ({ ...prev, ...found }));
+      addToast(`Endereço localizado: ${found.city}/${found.state}`, 'info');
+    } else {
+      addToast('CEP não encontrado. Preencha o endereço manualmente.', 'error');
     }
   };
+
+  const isDirty = isOpen && Boolean(
+    formData.name || formData.whatsapp || formData.email || formData.cpf || formData.birthDate ||
+    formData.cep || formData.address || formData.tags.length || formData.estimatedValue || tagInput
+  );
+  const guard = useUnsavedGuard(isDirty);
+  const requestClose = () => guard(onClose);
 
   // Keyboard shortcut: ESC to close
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
-        onClose();
+        requestClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, requestClose]);
 
   // Quick preset test data
   const handleFillDemo = () => {
@@ -216,17 +198,25 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
     addToast('Dados de exemplo preenchidos!', 'info');
   };
 
+  // Marcar/desmarcar: cada procedimento é independente; valor e interesse acompanham a seleção
   const handleSelectProcedure = (proc: { name: string; value: number }) => {
     setFormData(prev => {
       const exists = prev.tags.includes(proc.name);
-      const newTags = exists ? prev.tags.filter(t => t !== proc.name) : [...prev.tags, proc.name];
+      const tags = exists ? prev.tags.filter(t => t !== proc.name) : [...prev.tags, proc.name];
+      const selected = PROCEDURES.filter(p => tags.includes(p.name));
       return {
         ...prev,
-        procedureType: proc.name,
-        estimatedValue: proc.value,
-        tags: newTags
+        tags,
+        procedureType: selected.map(p => p.name).join(', ').slice(0, 255),
+        estimatedValue: selected.reduce((sum, p) => sum + p.value, 0)
       };
     });
+  };
+
+  const removeTag = (tag: string) => {
+    const proc = PROCEDURES.find(p => p.name === tag);
+    if (proc) handleSelectProcedure(proc);
+    else setFormData(prev => ({ ...prev, tags: prev.tags.filter(t => t !== tag) }));
   };
 
   const addCustomTag = () => {
@@ -293,7 +283,7 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          onClick={onClose}
+          onClick={requestClose}
           className="absolute inset-0 bg-slate-950/70 backdrop-blur-md"
         />
 
@@ -335,7 +325,7 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
                 <span>Exemplo</span>
               </button>
               <button 
-                onClick={onClose} 
+                onClick={requestClose} 
                 className="w-9 h-9 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-all cursor-pointer"
                 title="Fechar (Esc)"
               >
@@ -391,7 +381,7 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
           </div>
 
           {/* Form Body */}
-          <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto custom-scrollbar p-5 sm:p-6 space-y-5">
+          <form onSubmit={handleSubmit} onKeyDown={e => { if (e.key === 'Enter' && (e.target as HTMLElement).tagName === 'INPUT') e.preventDefault(); }} className="flex-1 overflow-y-auto custom-scrollbar p-5 sm:p-6 space-y-5">
             {/* DUPLICATE WARNING ALERT BANNER */}
             {duplicateWarning?.isDuplicate && (
               <motion.div
@@ -528,6 +518,7 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-slate-500 dark:text-slate-400 block ml-0.5">
                       Data de Nascimento
+                      {ageLabel(formData.birthDate) && <span className="ml-1.5 text-blue-600 dark:text-blue-400">({ageLabel(formData.birthDate)})</span>}
                     </label>
                     <input 
                       type="date"
@@ -599,11 +590,11 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
               >
                 <div>
                   <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest ml-1 block mb-2">
-                    Selecione Procedimentos de Interesse (Sugestões Rápidas)
+                    Procedimentos de interesse (clique para marcar ou desmarcar)
                   </label>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {POPULAR_PROCEDURES.map((proc, idx) => {
-                      const isSelected = formData.tags.includes(proc.name) || formData.procedureType === proc.name;
+                    {PROCEDURES.map((proc, idx) => {
+                      const isSelected = formData.tags.includes(proc.name);
                       return (
                         <button
                           key={idx}
@@ -640,7 +631,7 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
                         type="number"
                         placeholder="2500"
                         className="w-full pl-10 pr-4 py-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all dark:text-white font-bold"
-                        value={formData.estimatedValue}
+                        value={formData.estimatedValue || ''}
                         onChange={e => setFormData({ ...formData, estimatedValue: Number(e.target.value) || 0 })}
                       />
                     </div>
@@ -666,13 +657,14 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
                     <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-widest ml-1">
                       Responsável Comercial
                     </label>
-                    <input 
-                      type="text"
-                      placeholder="Ex: Amanda Comercial"
-                      className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none transition-all dark:text-white"
+                    <select
+                      className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none transition-all dark:text-white"
                       value={formData.responsibleName}
                       onChange={e => setFormData({ ...formData, responsibleName: e.target.value })}
-                    />
+                    >
+                      <option value="">Selecione o responsável</option>
+                      {members.map(m => <option key={m.id || m.name} value={m.name}>{m.name}</option>)}
+                    </select>
                   </div>
                 </div>
 
@@ -704,7 +696,7 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
                         {tag}
                         <button 
                           type="button" 
-                          onClick={() => setFormData({ ...formData, tags: formData.tags.filter(t => t !== tag) })}
+                          onClick={() => removeTag(tag)}
                           className="hover:text-rose-500 cursor-pointer"
                         >
                           <X size={12} />
@@ -807,7 +799,7 @@ export default function NewLeadModal({ isOpen, onClose, onAddLead }: NewLeadModa
             <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
               <button 
                 type="button" 
-                onClick={onClose}
+                onClick={requestClose}
                 className="px-5 py-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-bold rounded-xl transition-colors cursor-pointer"
               >
                 Cancelar

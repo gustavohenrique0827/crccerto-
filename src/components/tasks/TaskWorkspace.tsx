@@ -25,7 +25,7 @@ import { exportToCSV } from '@/src/lib/exportUtils';
 import { MessageCircle as MessageIcon } from 'lucide-react';
 import TaskModal from '../dashboard/TaskModal';
 
-import { useTasks, CrmTask, dueState } from '@/src/lib/tasksStore';
+import { useTasks, CrmTask, dueState, isoDay } from '@/src/lib/tasksStore';
 import { isSupabaseConfigured, newUuid } from '@/src/lib/supabase';
 
 type Task = CrmTask;
@@ -58,9 +58,11 @@ export default function TaskWorkspace() {
       clinicId: targetClinic?.id,
       priority: taskData.priority || 'medium',
       status: 'todo',
-      dueDate: taskData.dueDate || new Date().toISOString().split('T')[0],
+      dueDate: taskData.dueDate || isoDay(),
       patientName: taskData.leadName || undefined,
-      leadId: taskData.leadId || undefined
+      leadId: taskData.leadId || undefined,
+      createdBy: user?.id,
+      createdByName: user?.name
     };
     persist(newTask, 'Tarefa criada com sucesso!');
   };
@@ -85,7 +87,7 @@ export default function TaskWorkspace() {
     addToast(ok ? 'Tarefa excluída.' : 'Não foi possível excluir a tarefa no banco de dados.', ok ? 'info' : 'error');
   };
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = isoDay();
 
   const filteredTasks = useMemo(() => {
     return tasks.filter(t => {
@@ -305,7 +307,10 @@ export default function TaskWorkspace() {
                         <div className="w-6 h-6 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-600">
                           <User size={12} />
                         </div>
-                        <span className="text-xs font-medium text-slate-600 dark:text-slate-400">{task.responsible}</span>
+                        <div>
+                          <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">{task.responsible}</span>
+                          {task.createdByName && <span className="block text-[10px] text-slate-400">Criada por {task.createdByName}</span>}
+                        </div>
                       </div>
                     </td>
                     <td className="px-6 py-4">
@@ -392,6 +397,10 @@ export default function TaskWorkspace() {
                     {task.description && (
                       <p className="text-[10px] text-slate-500 line-clamp-2 mb-3">{task.description}</p>
                     )}
+                    <p className="text-[10px] text-slate-500 mt-2">
+                      Responsável: <strong>{task.responsible || '—'}</strong>
+                      {task.createdByName && <> · Criada por {task.createdByName}</>}
+                    </p>
                     <div className="flex items-center justify-between pt-3 border-t border-slate-50 dark:border-slate-800 mt-2">
                        <div className="flex items-center gap-1.5 text-[9px] font-bold text-slate-400 uppercase">
                           <Clock size={10} />

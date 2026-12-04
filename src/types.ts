@@ -121,6 +121,7 @@ export interface Lead {
   createdAt: string;
   tags: string[];
   notes?: string;
+  saleDetails?: import('./lib/sale').SaleDetails;
 }
 
 export interface LeadTrackingData {

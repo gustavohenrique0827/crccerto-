@@ -17,6 +17,8 @@ export interface CrmTask {
   dueDate: string; // YYYY-MM-DD
   patientName?: string;
   leadId?: string;
+  createdBy?: string;
+  createdByName?: string;
 }
 
 const KEY = 'crm_tasks_data';
@@ -52,11 +54,13 @@ function rowToTask(r: any): CrmTask {
     status: r.status || 'todo',
     dueDate: r.due_date ? String(r.due_date).slice(0, 10) : '',
     patientName: r.patient_name || undefined,
-    leadId: r.lead_id || undefined
+    leadId: r.lead_id || undefined,
+    createdBy: r.created_by || undefined
   };
 }
 
 function taskToRow(t: CrmTask, createdBy?: string): Record<string, any> {
+  const creator = t.createdBy || createdBy;
   return {
     id: t.id,
     clinic_id: t.clinicId,
@@ -70,7 +74,8 @@ function taskToRow(t: CrmTask, createdBy?: string): Record<string, any> {
     status: t.status,
     due_date: t.dueDate ? `${t.dueDate}T12:00:00Z` : null,
     completed_at: t.status === 'completed' ? new Date().toISOString() : null,
-    created_by: isUuid(createdBy) ? createdBy : null
+    // Fora do payload quando desconhecido: editar a tarefa não apaga quem a criou
+    ...(isUuid(creator) ? { created_by: creator } : {})
   };
 }
 
@@ -82,7 +87,9 @@ async function loadFromDb(): Promise<CrmTask[] | null> {
     console.error('Erro ao carregar tarefas do Supabase:', error.message);
     return null;
   }
-  return (data || []).map(rowToTask);
+  const tasks = (data || []).map(rowToTask);
+  const names = new Map(((await fetchProfilesFromDb()) || []).map(p => [p.id, p.fullName]));
+  return tasks.map(t => ({ ...t, createdByName: t.createdBy ? names.get(t.createdBy) : undefined }));
 }
 
 export async function saveTaskToDb(task: CrmTask, createdBy?: string): Promise<boolean> {
@@ -103,6 +110,18 @@ export async function deleteTaskFromDb(id: string): Promise<boolean> {
   const { error } = await sb.from('tasks').delete().eq('id', id);
   if (error) console.error('Erro ao excluir tarefa no Supabase:', error.message);
   return !error;
+}
+
+export const loadTasks = async (): Promise<CrmTask[]> => (await loadFromDb()) ?? readLocal();
+
+/** Cria uma tarefa fora de um componente com lista própria (ficha do lead, atalhos). */
+export async function createTask(task: CrmTask, createdBy?: string): Promise<boolean> {
+  const ok = await saveTaskToDb(task, createdBy);
+  if (ok) {
+    writeLocal([task, ...readLocal().filter(t => t.id !== task.id)]);
+    window.dispatchEvent(new Event('crm_tasks_updated'));
+  }
+  return ok;
 }
 
 /** Lista de tarefas: banco quando o Supabase está ativo, localStorage caso contrário. */
@@ -135,8 +154,9 @@ export function useTasks() {
       return next;
     });
     const ok = await saveTaskToDb(task, createdBy);
-    if (!ok) refresh();
-    window.dispatchEvent(new Event('crm_tasks_updated_local'));
+    // Avisa as outras listas (tela de Tarefas, ficha do lead, painel)
+    if (ok) window.dispatchEvent(new Event('crm_tasks_updated'));
+    else refresh();
     return ok;
   }, [refresh]);
 
@@ -186,7 +206,7 @@ export function useAssignableMembers(currentUser?: { id: string; name: string } 
   return members;
 }
 
-const isoDay = (offset = 0) => {
+export const isoDay = (offset = 0) => {
   const d = new Date();
   d.setDate(d.getDate() + offset);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;

@@ -32,14 +32,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import KanbanCard from './KanbanCard';
 import { stageList } from '@/src/lib/funnelConfig';
 import { cn } from '@/src/lib/utils';
+import type { AssignableMember } from '@/src/lib/tasksStore';
 
-
-const AVAILABLE_OWNERS = [
-  'Dr. Roberto Silva',
-  'Dra. Marina Costa',
-  'Sofia Mendes (CRC)',
-  'Lucas Duarte (CRC)'
-];
 
 export interface StageGoal {
   targetCount: number;
@@ -73,6 +67,7 @@ interface KanbanColumnProps {
   onOpenDetail: (lead: Lead) => void;
   onStatusChange: (leadId: string, newStatus: LeadStatus) => void;
   focusedLeadId?: string | null;
+  teamMembers?: AssignableMember[];
   isCompact?: boolean;
   columnWidth?: number;
   isDraggingLead?: boolean;
@@ -93,6 +88,7 @@ export default function KanbanColumn({
   onOpenDetail, 
   onStatusChange, 
   focusedLeadId,
+  teamMembers = [],
   isCompact,
   columnWidth = 280,
   isDraggingLead = false,
@@ -449,7 +445,7 @@ export default function KanbanColumn({
 
                       {activeSubMenu === 'owner' && (
                         <div className="bg-[var(--color-surface-sunken)] p-1.5 border-y border-[var(--color-border-default)] space-y-1">
-                          {AVAILABLE_OWNERS.map(owner => (
+                          {teamMembers.map(({ name: owner }) => (
                             <button
                               key={owner}
                               onClick={() => handleApplyBatchOwner(owner)}
